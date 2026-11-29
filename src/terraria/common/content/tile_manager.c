@@ -883,13 +883,12 @@ static void apply_tile_flags(patch_handle_t main_type) {
                               id, merge_with_all);
             if (tile->container)
                 set_tile_set_bool(sets_type, "IsAContainer", id, true);
-            /* 容器/可交互图格要参与高亮描边：PE 的触摸命中与智能光标高亮
-             * 都会查 Main.IsInteractionHighlighted，而它依赖
-             * TileID.Sets.HasOutlines + TextureAssets.HighlightMask。
-             * 之前只扩了 HighlightMask 数组，没置 HasOutlines，所以既不亮
-             * 也点不到。 */
-            if (tile->container || tile->interactable)
-                set_tile_set_bool(sets_type, "HasOutlines", id, true);
+            /* HasOutlines 不能在这里设：PC 的 AssetInitializer.Load 会遍历
+             * TextureAssets.HighlightMask.Length，看到 HasOutlines[id] 就
+             * LoadAsset("Images/Misc/TileOutlines/Tiles_<id>")，而自定义
+             * 图格没有这个资源，会抛 AssetLoadException。
+             * 改为贴图加载完成后、HighlightMask 已用原版模板填好再设置，
+             * 见 apply_has_outlines_after_load()。 */
             if (tile->object_style == TERRARIA_TILE_OBJECT_PLATFORM) {
                 set_tile_set_bool(sets_type, "Platforms", id, true);
             } else if (tile->object_style == TERRARIA_TILE_OBJECT_TORCH) {
@@ -1055,6 +1054,33 @@ static void fill_vanilla_reference_slots(int total) {
             patchlib_free(field);
         patchlib_free(materials);
     }
+}
+
+/* 贴图加载完成后设置自定义交互图格的 HasOutlines。
+ * 前提：TextureAssets.HighlightMask 的新槽位已经用原版模板 Asset 填好。 */
+static void apply_has_outlines_after_load(void) {
+    patch_handle_t tile_id_type =
+            patchlib_type_get_type("Terraria.ID", "TileID");
+    if (!patchlib_is_valid(tile_id_type))
+        return;
+    patch_handle_t sets_type =
+            patchlib_type_get_inner_type(tile_id_type, "Sets");
+    patchlib_free(tile_id_type);
+    if (!patchlib_is_valid(sets_type))
+        return;
+
+    for (size_t i = 0;
+         i < tefstd_vector_size(&g_terraria_tile_registry); ++i) {
+        terraria_tile_handle_t *tile =
+                *(terraria_tile_handle_t **)tefstd_vector_at(
+                        &g_terraria_tile_registry, i);
+        if (!tile || tile->runtime_id < 0)
+            continue;
+        if (tile->container || tile->interactable)
+            set_tile_set_bool(sets_type, "HasOutlines",
+                              tile->runtime_id, true);
+    }
+    patchlib_free(sets_type);
 }
 
 /* TileMaterials 的静态构造里才 new 出 MaterialsByTileId，如果我们在它初始化
@@ -1664,6 +1690,10 @@ static void tile_init_textures_impl(void) {
 
     /* LoadTextures 之后高亮描边图才有真实 Asset，这里再补一次模板填充 */
     fill_vanilla_reference_slots(total);
+
+    /* 现在才把 HasOutlines 打开：否则 PC 的 AssetInitializer 会尝试加载
+     * 不存在的 TileOutlines/Tiles_<custom id>。 */
+    apply_has_outlines_after_load();
 }
 
 static void set_tile_property_bool(patch_handle_t type, patch_handle_t obj,
