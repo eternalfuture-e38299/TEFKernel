@@ -1098,11 +1098,22 @@ static bool world_load_prefix(patch_handle_t this, void **args,
     const int count = read_world_header_tile_count(wld);
     free(wld);
 
-    if (count > terraria_tile_id_get_capacity()) {
-        TEKLOG_INFO("tef_tile_save: world header tile count = %d "
+    /* PE 的 SaveFileFormatHeader 把图格数写死成 754，世界里却可能有自定义 id，
+     * 所以头部数量不可信：必须同时看伴生表里出现过的最大自定义 id。
+     * 扩容不只是扩表，还会触发 PE 的二进制补丁（把 TileID.Count 比较立即数
+     * 改成新上限）和 TileData.TileLists 扩容；少了这一步，LoadWorldTiles 里
+     * 自定义 id 会在 GetTileDefinition 的错误日志分支里直接 SIGSEGV。 */
+    int required = count;
+    const int from_table = tef_tile_save_required_tile_count();
+    if (from_table > required) {
+        required = from_table;
+    }
+
+    if (required > terraria_tile_id_get_capacity()) {
+        TEKLOG_INFO("tef_tile_save: world tile count = %d "
                     "(capacity %d -> %d)",
-                    count, terraria_tile_id_get_capacity(), count);
-        terraria_tile_manager_resize_to(count);
+                    count, terraria_tile_id_get_capacity(), required);
+        terraria_tile_manager_resize_to(required);
         terraria_tile_manager_init_textures();
     }
     return false; /* 继续执行原函数 */

@@ -180,6 +180,201 @@ static void ensure_tile_access_initialized(void) {
 #endif
 }
 
+/* ---- PE TileData.TileLists 扩容 ----
+ *
+ * TileData 的哈希表只按原版图格分配：TileLists 固定 3088384 项
+ * （754 << 12），桶下标 = tileType << 12 | 其它标志位。
+ * 一旦读档/放置遇到自定义 id（>= 754），GetTileDefinition 就会越界访问
+ * TileLists 后面的内存：754 是踩到相邻字段，755 直接 SIGSEGV。
+ *
+ * 这里在 TileData.Allocate 之后把 TileLists 换成按当前图格总数扩容的
+ * 新表，并把现有定义重新散列。TileListNext/Previous 同时被哈希链和
+ * 空闲链复用，所以只重排「引用计数 > 0」的定义，空闲链原样保留。 */
+#if defined(__ANDROID__)
+static uint32_t **g_pe_lists_slot = NULL;
+static uint32_t **g_pe_list_next_slot = NULL;
+static uint32_t **g_pe_list_prev_slot = NULL;
+static const int32_t *const *g_pe_ref_count_slot = NULL;
+static const uint8_t *const *g_pe_bheader_slot = NULL;
+static const uint8_t *const *g_pe_bheader2_slot = NULL;
+static const uint8_t *const *g_pe_bheader3_slot = NULL;
+static const int *g_pe_total_tile_count_slot = NULL;
+static size_t g_pe_lists_capacity = 0;
+static int g_pe_lists_wanted = 0;
+static bool g_pe_lists_hook_installed = false;
+
+static bool pe_lists_resolve(void) {
+    ensure_tile_access_initialized();
+    if (!patchlib_is_valid(g_pe_tile_data_class))
+        return false;
+
+    if (!g_pe_lists_slot) {
+        patch_handle_t f = patchlib_type_get_field(g_pe_tile_data_class, "TileLists");
+        if (patchlib_is_valid(f))
+            g_pe_lists_slot = (uint32_t **)patchlib_field_get_pointer(f, PATCH_NULL);
+    }
+    if (!g_pe_list_next_slot) {
+        patch_handle_t f = patchlib_type_get_field(g_pe_tile_data_class, "TileListNext");
+        if (patchlib_is_valid(f))
+            g_pe_list_next_slot = (uint32_t **)patchlib_field_get_pointer(f, PATCH_NULL);
+    }
+    if (!g_pe_list_prev_slot) {
+        patch_handle_t f = patchlib_type_get_field(g_pe_tile_data_class, "TileListPrevious");
+        if (patchlib_is_valid(f))
+            g_pe_list_prev_slot = (uint32_t **)patchlib_field_get_pointer(f, PATCH_NULL);
+    }
+    if (!g_pe_ref_count_slot) {
+        patch_handle_t f = patchlib_type_get_field(g_pe_tile_data_class, "TileReferenceCount");
+        if (patchlib_is_valid(f))
+            g_pe_ref_count_slot = (const int32_t *const *)patchlib_field_get_pointer(f, PATCH_NULL);
+    }
+    if (!g_pe_bheader_slot) {
+        patch_handle_t f = patchlib_type_get_field(g_pe_tile_data_class, "TileBHeader");
+        if (patchlib_is_valid(f))
+            g_pe_bheader_slot = (const uint8_t *const *)patchlib_field_get_pointer(f, PATCH_NULL);
+    }
+    if (!g_pe_bheader2_slot) {
+        patch_handle_t f = patchlib_type_get_field(g_pe_tile_data_class, "TileBHeader2");
+        if (patchlib_is_valid(f))
+            g_pe_bheader2_slot = (const uint8_t *const *)patchlib_field_get_pointer(f, PATCH_NULL);
+    }
+    if (!g_pe_bheader3_slot) {
+        patch_handle_t f = patchlib_type_get_field(g_pe_tile_data_class, "TileBHeader3");
+        if (patchlib_is_valid(f))
+            g_pe_bheader3_slot = (const uint8_t *const *)patchlib_field_get_pointer(f, PATCH_NULL);
+    }
+    if (!g_pe_total_tile_count_slot) {
+        patch_handle_t f = patchlib_type_get_field(g_pe_tile_data_class, "TotalTileCount");
+        if (patchlib_is_valid(f))
+            g_pe_total_tile_count_slot = (const int *)patchlib_field_get_pointer(f, PATCH_NULL);
+    }
+
+    return g_pe_lists_slot && g_pe_list_next_slot && g_pe_list_prev_slot &&
+           g_pe_ref_count_slot && g_pe_bheader_slot && g_pe_bheader2_slot &&
+           g_pe_bheader3_slot && g_pe_total_tile_count_slot &&
+           g_pe_tile_type_slot && g_pe_tile_sheader_slot &&
+           g_pe_tile_framey_slot;
+}
+
+/* 与 TileData.GetTileDefinition 完全一致的桶下标计算。 */
+static int pe_definition_bucket(int def, const uint16_t *types,
+                                const int16_t *sheaders, const int16_t *frame_ys,
+                                const uint8_t *b0, const uint8_t *b2,
+                                const uint8_t *b3) {
+    if ((sheaders[def] & 0x20) != 0) {
+        const int type = types[def];
+        const int v17 = frame_ys[def] / 16; /* 与原版一样向 0 取整 */
+        const int v18 = v17 >= 0 ? v17 : v17 + 15;
+        return ((type << 12) | (16 * b2[def])) + v17 - (v18 & ~15);
+    }
+    return b0[def] | (b2[def] << 8) | ((b3[def] & 0xF) << 16);
+}
+
+static void pe_lists_resize(int total) {
+    if (total > g_pe_lists_wanted)
+        g_pe_lists_wanted = total;
+    if (total <= 0)
+        total = g_pe_lists_wanted;
+    if (total <= 0)
+        return;
+
+    /* 桶下标最大约为 (total-1) << 12 + 255，多留一整页做余量。 */
+    const size_t needed = ((size_t)total + 1u) * 4096u;
+    if (needed <= g_pe_lists_capacity)
+        return;
+    if (!pe_lists_resolve())
+        return;
+
+    uint32_t *old_lists = *g_pe_lists_slot;
+    if (!old_lists)
+        return; /* TileData.Allocate 还没跑，等它的 postfix 再扩 */
+
+    uint32_t *lists = malloc(needed * sizeof(uint32_t));
+    if (!lists) {
+        TEKLOG_ERROR("tile PE: TileLists realloc (%zu entries) failed", needed);
+        return;
+    }
+    memset(lists, 0xff, needed * sizeof(uint32_t));
+
+    uint32_t *next = *g_pe_list_next_slot;
+    uint32_t *prev = *g_pe_list_prev_slot;
+    const int32_t *refs = *g_pe_ref_count_slot;
+    const uint16_t *types = *g_pe_tile_type_slot;
+    const int16_t *sheaders = *g_pe_tile_sheader_slot;
+    const int16_t *frame_ys = *g_pe_tile_framey_slot;
+    const uint8_t *b0 = *g_pe_bheader_slot;
+    const uint8_t *b2 = *g_pe_bheader2_slot;
+    const uint8_t *b3 = *g_pe_bheader3_slot;
+    const int total_defs = *g_pe_total_tile_count_slot;
+
+    int rehashed = 0;
+    if (next && prev && refs && types && sheaders && frame_ys && b0 && b2 && b3) {
+        const int limit = total_defs > 0 && total_defs < 200000
+                                  ? total_defs
+                                  : 200000;
+        for (int def = 0; def < limit; ++def) {
+            if (refs[def] <= 0)
+                continue; /* 空闲定义：它的 next/prev 属于空闲链，不能动 */
+
+            const int bucket = pe_definition_bucket(def, types, sheaders,
+                                                    frame_ys, b0, b2, b3);
+            if (bucket < 0 || (size_t)bucket >= needed)
+                continue;
+
+            const uint32_t head = lists[bucket];
+            next[def] = head;
+            prev[def] = (uint32_t)-1;
+            if (head != (uint32_t)-1)
+                prev[head] = (uint32_t)def;
+            lists[bucket] = (uint32_t)def;
+            ++rehashed;
+        }
+    }
+
+    *g_pe_lists_slot = lists;
+    g_pe_lists_capacity = needed;
+    TEKLOG_INFO("tile PE: TileLists %zu -> %zu entries (rehashed %d defs)",
+                (size_t)3088384, needed, rehashed);
+}
+
+static void pe_tile_allocate_postfix(patch_handle_t this, void **args,
+                                     void *result,
+                                     const patch_method_signature_t *sig) {
+    (void)this;
+    (void)args;
+    (void)result;
+    (void)sig;
+    /* Allocate 刚把 TileLists 初始化成原版大小，立刻换掉。 */
+    pe_lists_resize(g_pe_lists_wanted > 0 ? g_pe_lists_wanted
+                                          : g_tile_capacity);
+}
+
+static void pe_lists_ensure_hook(void) {
+#if defined(__ANDROID__)
+    if (g_pe_lists_hook_installed)
+        return;
+    ensure_tile_access_initialized();
+    if (!patchlib_is_valid(g_pe_tile_data_class))
+        return;
+    patch_handle_t allocate = patchlib_type_get_method_by_param_count(
+            g_pe_tile_data_class, "Allocate", 2);
+    if (patchlib_is_valid(allocate)) {
+        const patch_hook_id_t hook = patchlib_install_prepost_hook(
+                allocate, NULL, pe_tile_allocate_postfix);
+        if (hook != PATCH_HOOK_INVALID_ID) {
+            g_pe_lists_hook_installed = true;
+            TEKLOG_INFO("tile PE: hooked TileData.Allocate (TileLists resize)");
+        } else {
+            TEKLOG_WARN("tile PE: hook TileData.Allocate failed");
+        }
+        patchlib_free(allocate);
+    } else {
+        TEKLOG_WARN("tile PE: TileData.Allocate not found");
+    }
+#endif
+}
+#endif /* __ANDROID__ */
+
 static bool read_tile_from_arg(void *arg_ptr, unsigned short *out_type,
                                bool *out_active, short *out_frame_x,
                                short *out_frame_y) {
@@ -1510,6 +1705,10 @@ static void tile_resize_impl(int total) {
         resize_all_type_tile_arrays(tile_data_type, total);
         patchlib_free(tile_data_type);
     }
+    /* TileData.TileLists 只按原版图格数分配，不扩的话自定义 id 会在
+     * GetTileDefinition 里越界（读档直接 SIGSEGV）。 */
+    pe_lists_ensure_hook();
+    pe_lists_resize(total);
 #endif
 
     resize_tile_merge(main_type, total);
