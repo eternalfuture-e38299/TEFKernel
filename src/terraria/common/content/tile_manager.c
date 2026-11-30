@@ -3255,6 +3255,119 @@ static bool read_tile_at(int x, int y, unsigned short *out_type,
 #endif
 }
 
+bool terraria_tile_manager_read_cell(int x, int y, unsigned short *out_type,
+                                     bool *out_active, short *out_frame_x,
+                                     short *out_frame_y) {
+    return read_tile_at(x, y, out_type, out_active, out_frame_x, out_frame_y);
+}
+
+bool terraria_tile_manager_write_cell(int x, int y, unsigned short type,
+                                      short frame_x, short frame_y) {
+    ensure_tile_access_initialized();
+#if defined(__ANDROID__)
+    const int max_x = g_pe_max_tiles_x_slot ? *g_pe_max_tiles_x_slot : 0;
+    const int max_y = g_pe_max_tiles_y_slot ? *g_pe_max_tiles_y_slot : 0;
+    if (max_x <= 0 || max_y <= 0 || x < 0 || y < 0 || x >= max_x || y >= max_y)
+        return false;
+
+    static patch_handle_t m_set_type = PATCH_NULL;
+    static patch_handle_t m_set_frame = PATCH_NULL;
+    static patch_handle_t m_set_header = PATCH_NULL;
+    if (!patchlib_is_valid(m_set_type) || !patchlib_is_valid(m_set_frame) ||
+        !patchlib_is_valid(m_set_header)) {
+        patch_handle_t tile_data = patchlib_type_get_type("Terraria", "TileData");
+        if (!patchlib_is_valid(tile_data))
+            return false;
+        m_set_type = patchlib_type_get_method_by_param_count(
+                tile_data, "SetType", 2);
+        m_set_frame = patchlib_type_get_method_by_param_count(
+                tile_data, "SetFrameXY", 3);
+        m_set_header = patchlib_type_get_method_by_param_count(
+                tile_data, "SetSHeader", 2);
+        patchlib_free(tile_data);
+    }
+    if (!patchlib_is_valid(m_set_type) || !patchlib_is_valid(m_set_frame) ||
+        !patchlib_is_valid(m_set_header))
+        return false;
+
+    int index = y * max_x + x;
+    unsigned short next = type;
+    short fx = frame_x, fy = frame_y;
+    void *set_args[2] = {&index, &next};
+    if (!patchlib_method_invoke_args(m_set_type, PATCH_NULL, NULL, set_args))
+        return false;
+
+    /* active 位在 sHeader（0x20）：type=0 但 active 仍为 1 时是泥土，
+     * 清成空气必须显式去掉这一位。SetType 会重建定义，重新读一次。 */
+    if (g_pe_tile_lookup_slot && g_pe_tile_sheader_slot) {
+        const uint32_t *lookup = *g_pe_tile_lookup_slot;
+        const int16_t *headers = *g_pe_tile_sheader_slot;
+        if (lookup && headers) {
+            const uint32_t def = lookup[index];
+            if (def < 200000u) {
+                short header = headers[def];
+                header = (short)(type == 0 ? (header & ~0x20)
+                                           : (header | 0x20));
+                void *header_args[2] = {&index, &header};
+                patchlib_method_invoke_args(m_set_header, PATCH_NULL, NULL,
+                                            header_args);
+            }
+        }
+    }
+
+    void *frame_args[3] = {&index, &fx, &fy};
+    patchlib_method_invoke_args(m_set_frame, PATCH_NULL, NULL, frame_args);
+    return true;
+#else
+    static patch_handle_t m_get_tile = PATCH_NULL;
+    if (!patchlib_is_valid(m_get_tile)) {
+        patch_handle_t framing = patchlib_type_get_type("Terraria", "Framing");
+        if (patchlib_is_valid(framing)) {
+            m_get_tile = patchlib_type_get_method_by_param_count(
+                    framing, "GetTileSafely", 2);
+            patchlib_free(framing);
+        }
+    }
+    if (!patchlib_is_valid(m_get_tile) || !patchlib_is_valid(f_pc_tile_type))
+        return false;
+
+    int ix = x, iy = y;
+    patch_handle_t tile = PATCH_NULL;
+    void *args[2] = {&ix, &iy};
+    if (!patchlib_method_invoke_args(m_get_tile, PATCH_NULL, &tile, args) ||
+        !patchlib_is_valid(tile))
+        return false;
+
+    unsigned short header = 0;
+    if (patchlib_is_valid(f_pc_tile_sheader))
+        patchlib_field_get_value(f_pc_tile_sheader, tile, &header);
+    if (type == 0)
+        header = (unsigned short)(header & ~0x20u);
+    else
+        header = (unsigned short)(header | 0x20u);
+    if (patchlib_is_valid(f_pc_tile_sheader))
+        patchlib_field_set_value(f_pc_tile_sheader, tile, &header);
+
+    patchlib_field_set_value(f_pc_tile_type, tile, &type);
+    if (patchlib_is_valid(f_pc_tile_framex))
+        patchlib_field_set_value(f_pc_tile_framex, tile, &frame_x);
+    if (patchlib_is_valid(f_pc_tile_framey))
+        patchlib_field_set_value(f_pc_tile_framey, tile, &frame_y);
+    patchlib_free(tile);
+    return true;
+#endif
+}
+
+void terraria_tile_manager_get_size(const terraria_tile_handle_t *tile,
+                                    int *out_width, int *out_height) {
+    if (!tile) {
+        if (out_width) *out_width = 1;
+        if (out_height) *out_height = 1;
+        return;
+    }
+    tile_geometry(tile, out_width, out_height);
+}
+
 static int tile_padding(const terraria_tile_handle_t *tile) {
     if (tile->coordinate_padding > 0)
         return tile->coordinate_padding;

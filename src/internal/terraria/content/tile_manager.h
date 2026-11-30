@@ -39,6 +39,32 @@ int terraria_tile_id_get_capacity(void);
  */
 void terraria_tile_manager_resize_to(int capacity);
 
+/**
+ * @brief 读取世界坐标处单个图格（跨 PC/PE）。
+ * @param out_type      图格类型（0 = 空气）
+ * @param out_active    是否激活
+ * @param out_frame_x   帧 X（可为 NULL）
+ * @param out_frame_y   帧 Y（可为 NULL）
+ * @return 坐标有效时返回 true
+ */
+bool terraria_tile_manager_read_cell(int x, int y, unsigned short *out_type,
+                                     bool *out_active, short *out_frame_x,
+                                     short *out_frame_y);
+
+/**
+ * @brief 改写世界坐标处单个图格（跨 PC/PE）。type=0 会清成空气。
+ *
+ * 读档占位用：缺失 Mod 的容器图格需要就地换成原版箱子。
+ */
+bool terraria_tile_manager_write_cell(int x, int y, unsigned short type,
+                                      short frame_x, short frame_y);
+
+/**
+ * @brief 取图格定义尺寸（多格结构宽高，含 object_style 预设）。
+ */
+void terraria_tile_manager_get_size(const terraria_tile_handle_t *tile,
+                                    int *out_width, int *out_height);
+
 #ifdef __cplusplus
 }
 #endif

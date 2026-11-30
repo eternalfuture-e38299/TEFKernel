@@ -130,6 +130,14 @@ typedef enum : uint8_t {
 #define TEF_SAVE_TILE_NAME      TEF_SAVE_TAG(TEF_SAVE_SEG_TILES, 0x01, 0x0003)
 #define TEF_SAVE_TILE_SAVED_ID  TEF_SAVE_TAG(TEF_SAVE_SEG_TILES, 0x01, 0x0004)
 #define TEF_SAVE_TILE_ORIGINAL_ID TEF_SAVE_TAG(TEF_SAVE_SEG_TILES, 0x01, 0x0005)
+/* 该图格保存时是否 frameImportant（多格/交互/容器）。读档时即使对应 Mod
+ * 未加载，也需要靠它决定是否读取帧数据，否则字节流会错位导致坏档。 */
+#define TEF_SAVE_TILE_IMPORTANT TEF_SAVE_TAG(TEF_SAVE_SEG_TILES, 0x01, 0x0006)
+/* 保存时该图格是否容器，以及多格结构尺寸。Mod 未加载时用来把整块多格
+ * 容器清掉，并在原位置放一个原版箱子占位，保住箱子里的物品。 */
+#define TEF_SAVE_TILE_CONTAINER TEF_SAVE_TAG(TEF_SAVE_SEG_TILES, 0x01, 0x0007)
+#define TEF_SAVE_TILE_WIDTH     TEF_SAVE_TAG(TEF_SAVE_SEG_TILES, 0x01, 0x0008)
+#define TEF_SAVE_TILE_HEIGHT    TEF_SAVE_TAG(TEF_SAVE_SEG_TILES, 0x01, 0x0009)
 
 /* ---- KEYBINDS（全局键位配置） ---- */
 #define TEF_SAVE_KEYBINDS_ARRAY  TEF_SAVE_TAG(TEF_SAVE_SEG_KEYBINDS, 0x00, 0x0100)
