@@ -53,6 +53,59 @@ static patch_handle_t read_buffer_max = PATCH_NULL;
 #endif
 static patch_handle_t who_am_i = PATCH_NULL;
 
+/* Message 155 (SyncChestSize) assumes Main.chest[index] already exists.
+ * A chest whose custom tile is unavailable can be absent on the client even
+ * though the server still owns and synchronizes its Chest record. */
+static void ensure_synced_chest_exists(int chest_index, int max_items) {
+    static patch_handle_t f_main_chest = PATCH_NULL;
+    static patch_handle_t chest_type = PATCH_NULL;
+    static patch_handle_t chest_ctor = PATCH_NULL;
+
+    if (chest_index < 0 || chest_index >= 8000)
+        return;
+    if (!patchlib_is_valid(f_main_chest)) {
+        patch_handle_t main_type = patchlib_type_get_type("Terraria", "Main");
+        if (patchlib_is_valid(main_type)) {
+            f_main_chest = patchlib_type_get_field(main_type, "chest");
+            patchlib_free(main_type);
+        }
+    }
+    if (!patchlib_is_valid(chest_type))
+        chest_type = patchlib_type_get_type("Terraria", "Chest");
+    if (!patchlib_is_valid(chest_ctor) && patchlib_is_valid(chest_type))
+        chest_ctor = patchlib_type_get_method_by_param_count(chest_type, ".ctor", 5);
+    if (!patchlib_is_valid(f_main_chest) || !patchlib_is_valid(chest_ctor))
+        return;
+
+    patch_handle_t chests = PATCH_NULL;
+    patchlib_field_get_value(f_main_chest, PATCH_NULL, &chests);
+    if (!patchlib_is_valid(chests) ||
+        (size_t) chest_index >= patchlib_array_length(chests)) {
+        if (patchlib_is_valid(chests)) patchlib_free(chests);
+        return;
+    }
+
+    patch_handle_t chest = PATCH_NULL;
+    patchlib_array_at(chests, (size_t) chest_index, &chest);
+    if (!patchlib_is_valid(chest)) {
+        int index = chest_index, x = 0, y = 0;
+        bool bank = false;
+        int count = (max_items > 0 && max_items <= 200) ? max_items : 40;
+        void *ctor_args[5] = {&index, &x, &y, &bank, &count};
+        patchlib_constructor_invoke(chest_ctor, &chest, ctor_args);
+        if (patchlib_is_valid(chest) &&
+            patchlib_array_set(chests, (size_t) chest_index, &chest)) {
+            TEKLOG_WARN("net: created missing chest %d before msg 155 (size=%d)",
+                        chest_index, count);
+        } else {
+            TEKLOG_ERROR("net: failed to create missing chest %d for msg 155",
+                         chest_index);
+        }
+    }
+    if (patchlib_is_valid(chest)) patchlib_free(chest);
+    patchlib_free(chests);
+}
+
 static bool send_data_hook(patch_handle_t instance, void **args,
                            const patch_method_signature_t *sig_info, void *result);
 
@@ -1314,6 +1367,22 @@ static bool get_data_hook(patch_handle_t instance, void **args,
      * 载体是原版已知消息号，必须只在 magic 命中时消费；
      * 真正的原版同名消息要继续走原版处理。 */
     tefkernel_crumb("recv msg=%u len=%d", (unsigned) msg_type, length);
+
+    if (msg_type == 155 && length >= 5) {
+        uint8_t payload[4] = {0};
+#if defined(__ANDROID__)
+        memcpy(payload, buffer + start + 1, sizeof payload);
+#else
+        for (size_t i = 0; i < sizeof payload; ++i)
+            patchlib_array_at(read_buffer_array, (size_t) start + 1 + i,
+                              &payload[i]);
+#endif
+        const int chest_index = (int) (int16_t) ((uint16_t) payload[0] |
+                                                 ((uint16_t) payload[1] << 8));
+        const int max_items = (int) (int16_t) ((uint16_t) payload[2] |
+                                               ((uint16_t) payload[3] << 8));
+        ensure_synced_chest_exists(chest_index, max_items);
+    }
 
     if (msg_type == TEFK_MOD_MESSAGE_ID) {
 #if defined(__ANDROID__)

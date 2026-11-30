@@ -38,9 +38,11 @@ typedef struct terraria_npc_ops_t {
      * @brief 每帧 AI。
      *
      * 默认（ai_after_vanilla = false）：调用后内核会跳过原版 NPC.AI()，
-     * 位移/重力/帧动画都要在回调里自己做。
+     * 仅替换 AI；UpdateNPC 的位移、重力、帧动画和网络更新仍由原版执行。
      *
      * ai_after_vanilla = true 时：先让原版 AI（按 aiStyle）执行，再回调。
+     * 回调在服务端和客户端都会执行；需要同步的 AI 状态变化由 Mod 按原版
+     * 约定设置 netUpdate，内核不会回滚位移或逐帧强制同步。
      * @warning instance 由 hook 管理器释放，不要持有
      */
     void (*ai)(terraria_npc_handle_t *current, patch_handle_t instance);

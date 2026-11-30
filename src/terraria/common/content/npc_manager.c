@@ -31,7 +31,18 @@ tefstd_vector_t g_terraria_npc_registry;
 
 static patch_handle_t npc_class = PATCH_NULL;
 static patch_handle_t f_type = PATCH_NULL;
+static patch_handle_t f_net_id = PATCH_NULL;
 static patch_handle_t f_active = PATCH_NULL;
+static patch_handle_t f_life = PATCH_NULL;
+static patch_handle_t f_life_max = PATCH_NULL;
+static patch_handle_t f_damage = PATCH_NULL;
+static patch_handle_t f_defense = PATCH_NULL;
+static patch_handle_t f_def_life_max = PATCH_NULL;
+static patch_handle_t f_def_damage = PATCH_NULL;
+static patch_handle_t f_def_defense = PATCH_NULL;
+static patch_handle_t f_set_frame_size = PATCH_NULL;
+static patch_handle_t f_ai_style = PATCH_NULL;
+static patch_handle_t f_no_smoothing_by_type = PATCH_NULL;
 
 /* NPC.type 字段偏移（dump.cs 确认实际偏移为 0x164），初始化时尝试通过 IL2CPP API 动态获取 */
 static int g_npc_type_offset = 0x164;
@@ -58,6 +69,8 @@ static patch_handle_t f_texture_npc = PATCH_NULL;      /* TextureAssets.Npc */
 static patch_handle_t f_npc_frame_count = PATCH_NULL;  /* Main.npcFrameCount */
 static patch_hook_id_t h_set_defaults = PATCH_HOOK_INVALID_ID;
 static patch_hook_id_t h_town_room_ctor = PATCH_HOOK_INVALID_ID;
+static patch_hook_id_t h_player_update = PATCH_HOOK_INVALID_ID;
+static patch_handle_t f_player_no_aggro = PATCH_NULL;
 static patch_hook_id_t h_npc_loot = PATCH_HOOK_INVALID_ID;
 static patch_handle_t f_has_room = PATCH_NULL;  /* TownRoomManager._hasRoom */
 static patch_hook_id_t h_ai = PATCH_HOOK_INVALID_ID;
@@ -512,8 +525,36 @@ static int resize_all_static_arrays(const char *ns, const char *cls,
     return done;
 }
 
+/* Check the actual player instance before vanilla NPC collision.
+ * Desktop constructor hooks currently skip ConstructorInfo callbacks, and
+ * receiving SyncNPC does not pass through the server's spawn-time sweep. */
+static bool player_update_prefix(patch_handle_t this, void **args,
+                                const patch_method_signature_t *sig_info,
+                                void *result) {
+    (void) args;
+    (void) result;
+    (void) sig_info;
+    const size_t count = tefstd_vector_size(&g_terraria_npc_registry);
+    if (!this || !count || !patchlib_is_valid(f_player_no_aggro)) return false;
+    const size_t need = (size_t) g_npc_base + count;
+    patch_handle_t array = PATCH_NULL;
+    patchlib_field_get_value(f_player_no_aggro, this, &array);
+    if (!patchlib_is_valid(array)) return false;
+    const size_t old_len = patchlib_array_length(array);
+    if (old_len < need) {
+        patch_handle_t bigger = patchlib_array_resize(array, need, NULL);
+        if (patchlib_is_valid(bigger)) {
+            patchlib_field_set_value(f_player_no_aggro, this, &bigger);
+            patchlib_free(bigger);
+        }
+    }
+    patchlib_free(array);
+    return false;
+}
+
 /* 扩容某个类型上的实例数组（如 Player.npcTypeNoAggro） */
 static void resize_player_arrays(const int base, const int new_size) {
+    (void) base;
     patch_handle_t main_cls = patchlib_type_get_type("Terraria", "Main");
     patch_handle_t player_cls = patchlib_type_get_type("Terraria", "Player");
     if (!patchlib_is_valid(main_cls) || !patchlib_is_valid(player_cls))
@@ -534,7 +575,7 @@ static void resize_player_arrays(const int base, const int new_size) {
                     continue;
                 patch_handle_t arr = PATCH_NULL;
                 patchlib_field_get_value(f_no_aggro, player, &arr);
-                if (arr && patchlib_array_length(arr) == (size_t) base) {
+                if (arr && patchlib_array_length(arr) < (size_t) new_size) {
                     patch_handle_t bigger =
                             patchlib_array_resize(arr, (size_t) new_size, NULL);
                     if (patchlib_is_valid(bigger)) {
@@ -546,7 +587,8 @@ static void resize_player_arrays(const int base, const int new_size) {
                 if (arr) patchlib_free(arr);
                 patchlib_free(player);
             }
-            TEKLOG_INFO("npc resize: npcTypeNoAggro %d/%zu players", patched, n);
+            if (patched > 0)
+                TEKLOG_DEBUG("npc resize: npcTypeNoAggro %d/%zu players", patched, n);
         }
         if (patchlib_is_valid(players)) patchlib_free(players);
     }
@@ -782,8 +824,11 @@ void terraria_npc_manager_resize(void) {
      * static readonly，可以运行时抬高。手机端是 const，改不了。 */
     short total = (short) new_size;
     patchlib_field_set_value(npc_id_count, NULL, &total);
-    TEKLOG_INFO("npc resize: NPCID.Count %d -> %d (desktop, 供绘制)", base,
-                new_size);
+    short actual = 0;
+    patchlib_field_get_value(npc_id_count, NULL, &actual);
+    if (actual != total)
+        TEKLOG_ERROR("npc resize: NPCID.Count expected=%d actual=%d", new_size,
+                     (int) actual);
 #endif
 }
 
@@ -931,7 +976,7 @@ static void set_defaults_postfix(patch_handle_t this, void **args, void *result,
     if (!this || !args || !args[0] || !patchlib_is_valid(f_type))
         return;
 
-    const int type = *(int *) args[0];
+    int type = *(int *) args[0];
     const int nid = type - g_npc_base;
     const size_t count = tefstd_vector_size(&g_terraria_npc_registry);
     if (nid < 0 || nid >= (int) count)
@@ -942,11 +987,58 @@ static void set_defaults_postfix(patch_handle_t this, void **args, void *result,
     if (!pp || !*pp)
         return;
     terraria_npc_handle_t *h = *pp;
-    TEKLOG_INFO("npc SetDefaults: type=%d nid=%d name=%s%s", type, nid,
-                h->internal_name ? h->internal_name : "?",
-                h->npc_ops.set_defaults ? "" : " (no defaults callback)");
+    patchlib_field_set_value(f_type, this, &type);
+    /* Both NewNPC and received SyncNPC run SetDefaults. Cover players loaded
+     * after content initialization before vanilla AI starts targeting them. */
+    resize_player_arrays(g_npc_base, g_npc_base + (int) count);
     if (h->npc_ops.set_defaults)
         h->npc_ops.set_defaults(h, this);
+
+    /* Vanilla UpdateNPC indexes NoMultiplayerSmoothingByAI[aiStyle]. tML
+     * bounds-checks that access; use the preceding per-type short circuit
+     * for custom AI (-1), without changing AI or network processing. */
+    int ai_style = 0;
+    if (patchlib_is_valid(f_ai_style))
+        patchlib_field_get_value(f_ai_style, this, &ai_style);
+    if (ai_style < 0 && patchlib_is_valid(f_no_smoothing_by_type)) {
+        patch_handle_t flags = PATCH_NULL;
+        patchlib_field_get_value(f_no_smoothing_by_type, NULL, &flags);
+        if (patchlib_is_valid(flags)) {
+            bool disabled = true;
+            if ((size_t) type < patchlib_array_length(flags))
+                patchlib_array_set(flags, (size_t) type, &disabled);
+            patchlib_free(flags);
+        }
+    }
+
+    /* Keep the network identity consistent with the registered type. */
+    if (patchlib_is_valid(f_net_id)) {
+        int net_id = type;
+        patchlib_field_set_value(f_net_id, this, &net_id);
+    }
+    /* Snapshot callback changes, matching vanilla's tail after tML invokes
+     * ModNPC.SetDefaults. */
+    int life_max = 1, damage = 0, defense = 0;
+    if (patchlib_is_valid(f_life_max))
+        patchlib_field_get_value(f_life_max, this, &life_max);
+    if (life_max <= 0) life_max = 1;
+    if (patchlib_is_valid(f_damage))
+        patchlib_field_get_value(f_damage, this, &damage);
+    if (patchlib_is_valid(f_defense))
+        patchlib_field_get_value(f_defense, this, &defense);
+    if (patchlib_is_valid(f_life))
+        patchlib_field_set_value(f_life, this, &life_max);
+    if (patchlib_is_valid(f_def_life_max))
+        patchlib_field_set_value(f_def_life_max, this, &life_max);
+    if (patchlib_is_valid(f_def_damage))
+        patchlib_field_set_value(f_def_damage, this, &damage);
+    if (patchlib_is_valid(f_def_defense))
+        patchlib_field_set_value(f_def_defense, this, &defense);
+    /* Rebuild the frame after mod defaults using the registered texture. */
+    if (patchlib_is_valid(f_set_frame_size)) {
+        bool rebuild = true;
+        patchlib_field_set_value(f_set_frame_size, this, &rebuild);
+    }
 
     /* boss=true 的自定义 NPC：给一个 Boss 头像索引，小地图才画得出来 */
     if (patchlib_is_valid(f_npc_boss) && patchlib_is_valid(f_boss_head_textures)) {
@@ -1366,6 +1458,8 @@ int terraria_npc_manager_spawn(const int runtime_id, const float x,
                                const float y) {
     TEKLOG_DEBUG("npc spawn: enter id=%d at (%d,%d)", runtime_id, (int) x, (int) y);
     ensure_local_player_aggro_array();
+    resize_player_arrays(g_npc_base,
+            g_npc_base + (int) tefstd_vector_size(&g_terraria_npc_registry));
     if (runtime_id < 0)
         return -1;
 
@@ -1425,6 +1519,26 @@ void terraria_npc_manager_init(void) {
     }
 
     f_type = patchlib_type_get_field(npc_class, "type");
+    f_net_id = patchlib_type_get_field(npc_class, "netID");
+    f_life = patchlib_type_get_field(npc_class, "life");
+    f_life_max = patchlib_type_get_field(npc_class, "lifeMax");
+    f_damage = patchlib_type_get_field(npc_class, "damage");
+    f_defense = patchlib_type_get_field(npc_class, "defense");
+    f_def_life_max = patchlib_type_get_field(npc_class, "defLifeMax");
+    f_def_damage = patchlib_type_get_field(npc_class, "defDamage");
+    f_def_defense = patchlib_type_get_field(npc_class, "defDefense");
+    f_set_frame_size = patchlib_type_get_field(npc_class, "setFrameSize");
+    f_ai_style = patchlib_type_get_field(npc_class, "aiStyle");
+    patch_handle_t smoothing_id = patchlib_type_get_type("Terraria.ID", "NPCID");
+    if (patchlib_is_valid(smoothing_id)) {
+        patch_handle_t sets = patchlib_type_get_inner_type(smoothing_id, "Sets");
+        if (patchlib_is_valid(sets)) {
+            f_no_smoothing_by_type = patchlib_type_get_field(
+                    sets, "NoMultiplayerSmoothingByType");
+            patchlib_free(sets);
+        }
+        patchlib_free(smoothing_id);
+    }
 #if defined(__ANDROID__)
     if (patchlib_is_valid(f_type)) {
         const size_t off = il2cpp_field_get_offset(f_type);
@@ -1500,6 +1614,18 @@ void terraria_npc_manager_init(void) {
         TEKLOG_INFO("npc: hooked NPC.SetDefaults (%d)", (int) h_set_defaults);
     } else {
         TEKLOG_ERROR("npc: NPC.SetDefaults(int,NPCSpawnParams) not found");
+    }
+
+    patch_handle_t player_cls = patchlib_type_get_type("Terraria", "Player");
+    if (patchlib_is_valid(player_cls)) {
+        f_player_no_aggro = patchlib_type_get_field(player_cls, "npcTypeNoAggro");
+        /* Avoid detouring the very large Player.Update method: Mono crashes
+         * while installing that hook on the supported desktop build. */
+        patch_handle_t update = patchlib_type_get_method_by_param_count(player_cls, "Update_NPCCollision", 0);
+        if (patchlib_is_valid(update))
+            h_player_update = patchlib_install_prepost_hook(update, player_update_prefix, NULL);
+        TEKLOG_INFO("npc: hooked Player.Update_NPCCollision (%d)", (int) h_player_update);
+        patchlib_free(player_cls);
     }
 
     patch_handle_t trm_cls = patchlib_type_get_type("Terraria.GameContent",
@@ -1583,6 +1709,10 @@ void terraria_npc_manager_destroy(void) {
     if (h_town_room_ctor != PATCH_HOOK_INVALID_ID) {
         patchlib_uninstall_hook(h_town_room_ctor);
         h_town_room_ctor = PATCH_HOOK_INVALID_ID;
+    }
+    if (h_player_update != PATCH_HOOK_INVALID_ID) {
+        patchlib_uninstall_hook(h_player_update);
+        h_player_update = PATCH_HOOK_INVALID_ID;
     }
 #if defined(__ANDROID__)
     if (g_orig_npc_ai) {
