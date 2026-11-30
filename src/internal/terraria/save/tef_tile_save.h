@@ -8,12 +8,15 @@
  * 这里的做法与 item 存档一致：
  *   1. 保存时把 (loader, mod, name) → 本次使用的数值 id 写进 <world>.tef；
  *   2. 读档时只按 (loader, mod, name) 重新解析 id，绝不直接信任数值 id；
- *   3. 解析结果与世界里的数值不同就重映射世界图格；Mod 缺失则降级成占位图格。
+ *   3. 解析结果与世界里的数值不同就重映射世界图格；Mod 缺失则降级成占位图格，
+ *      其中容器图格会在原位置换成原版箱子占位，保住 Main.chest 里的物品。
  *******************************************************************************/
 #ifndef TEFKERNEL_TEF_TILE_SAVE_H
 #define TEFKERNEL_TEF_TILE_SAVE_H
 
 #include <stdbool.h>
+
+#include "patchlib/type.h"
 
 #include "internal/terraria/save/tef_save_format.h"
 
@@ -39,6 +42,13 @@ void tef_tile_save_write_seg(tef_save_wbuf_t *seg);
 
 /** 读档后按身份重映射世界里的图格类型（无表/无需重映射时直接返回） */
 void tef_tile_save_apply_to_world(void);
+
+/**
+ * 读档时用伴生表里记录的 frameImportant 标记补齐 importance 位。
+ * Mod 未加载时 Main.tileFrameImportant 没有自定义图格，必须靠这个才能
+ * 按原样读取存档里的 frameX/frameY，避免字节流错位导致坏档。
+ */
+void tef_tile_save_fill_importance(patch_handle_t importance, int required);
 
 #ifdef __cplusplus
 }

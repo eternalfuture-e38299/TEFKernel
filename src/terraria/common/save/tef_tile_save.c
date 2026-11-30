@@ -25,9 +25,19 @@
  * 选它是因为一定有贴图、一定可挖、不会引入新的越界风险。 */
 #define TEF_TILE_FALLBACK_TYPE 0
 
+/* 缺失 Mod 的容器图格占位成原版箱子（TileID.Containers = 21）。
+ * 箱子记录本身还在 Main.chest 里，这样物品不会丢；整块多格容器
+ * 清掉后在原位放一个 2x2 原版箱子。 */
+#define TEF_TILE_PLACEHOLDER_CHEST 21
+
 typedef struct {
     int saved_id;
     int current_id;
+    int important;   /* -1 = 旧表未记录，0/1 = 保存时的 frameImportant */
+    int container;   /* 保存时是否为容器 */
+    int width;       /* 多格结构宽（0 = 旧表未记录） */
+    int height;      /* 多格结构高（0 = 旧表未记录） */
+    int missing;     /* Mod 未加载，已降级为占位 */
 } tef_tile_remap_t;
 
 typedef struct {
@@ -45,7 +55,9 @@ static void table_free(tef_tile_table_t *table) {
     memset(table, 0, sizeof *table);
 }
 
-static bool table_push(tef_tile_table_t *table, int saved_id, int current_id) {
+static bool table_push(tef_tile_table_t *table, int saved_id, int current_id,
+                       int important, int container, int width, int height,
+                       int missing) {
     if (table->count == table->capacity) {
         const size_t next = table->capacity ? table->capacity * 2 : 8;
         tef_tile_remap_t *items =
@@ -59,6 +71,11 @@ static bool table_push(tef_tile_table_t *table, int saved_id, int current_id) {
 
     table->items[table->count].saved_id = saved_id;
     table->items[table->count].current_id = current_id;
+    table->items[table->count].important = important;
+    table->items[table->count].container = container;
+    table->items[table->count].width = width;
+    table->items[table->count].height = height;
+    table->items[table->count].missing = missing;
     ++table->count;
     return true;
 }
@@ -76,7 +93,10 @@ static bool identity_present(const char *loader, const char *mod,
  *   3) 其它情况保持原 id。
  */
 static int resolve_tile_type(int saved_id, const char *loader, const char *mod,
-                             const char *name) {
+                             const char *name, int *out_missing) {
+    if (out_missing) {
+        *out_missing = 0;
+    }
     if (identity_present(loader, mod, name)) {
         terraria_tile_handle_t *tile =
                 terraria_tile_manager_find_tile(loader, mod, name);
@@ -84,6 +104,9 @@ static int resolve_tile_type(int saved_id, const char *loader, const char *mod,
             return tile->runtime_id;
         }
 
+        if (out_missing) {
+            *out_missing = 1;
+        }
         TEKLOG_WARN("tef_tile_save: tile %s.%s.%s not loaded, saved id %d -> "
                     "fallback %d",
                     loader, mod, name, saved_id, TEF_TILE_FALLBACK_TYPE);
@@ -103,9 +126,27 @@ static int resolve_tile_type(int saved_id, const char *loader, const char *mod,
     return TEF_TILE_FALLBACK_TYPE;
 }
 
+static int tile_saved_important(const terraria_tile_handle_t *tile) {
+    if (!tile) return 0;
+    if (tile->frame_important || tile->interactable || tile->container ||
+        tile->object_style != TERRARIA_TILE_OBJECT_NONE)
+        return 1;
+    if (tile->tile_width > 0 || tile->tile_height > 0 ||
+        tile->origin_x != 0 || tile->origin_y != 0 ||
+        tile->coordinate_width > 0 || tile->coordinate_padding > 0 ||
+        tile->coordinate_heights != NULL ||
+        tile->coordinate_height_count > 0 ||
+        tile->style_wrap_limit > 0 || tile->style_multiplier > 0 ||
+        tile->style_line_skip > 0 || tile->draw_y_offset != 0 ||
+        tile->style_horizontal || tile->anchor_wall)
+        return 1;
+    return 0;
+}
+
 static void table_add_entry(tef_tile_table_t *table, int saved_id,
                             const char *loader, const char *mod,
-                            const char *name) {
+                            const char *name, int important, int container,
+                            int width, int height) {
     /* 图格类型是 ushort：超出范围的值一定是坏档，直接忽略 */
     if (saved_id <= 0 || saved_id > 0xFFFF) {
         return;
@@ -114,11 +155,40 @@ static void table_add_entry(tef_tile_table_t *table, int saved_id,
         table->max_saved_id = saved_id;
     }
 
-    const int current_id = resolve_tile_type(saved_id, loader, mod, name);
-    if (current_id < 0 || current_id == saved_id) {
+    int missing = 0;
+    const int current_id =
+            resolve_tile_type(saved_id, loader, mod, name, &missing);
+    if (current_id < 0) {
         return;
     }
-    table_push(table, saved_id, current_id);
+    if (important < 0) {
+        /* 旧伴生表没有该字段：如果能按身份找到图格，用当前定义补上。 */
+        const terraria_tile_handle_t *tile =
+                identity_present(loader, mod, name)
+                        ? terraria_tile_manager_find_tile(loader, mod, name)
+                        : terraria_tile_manager_get_tile(saved_id);
+        important = tile_saved_important(tile);
+    }
+    if (container < 0) {
+        const terraria_tile_handle_t *tile =
+                identity_present(loader, mod, name)
+                        ? terraria_tile_manager_find_tile(loader, mod, name)
+                        : terraria_tile_manager_get_tile(saved_id);
+        container = tile && tile->container ? 1 : 0;
+    }
+    if (width <= 0 || height <= 0) {
+        const terraria_tile_handle_t *tile =
+                identity_present(loader, mod, name)
+                        ? terraria_tile_manager_find_tile(loader, mod, name)
+                        : terraria_tile_manager_get_tile(saved_id);
+        int w = 1, h = 1;
+        terraria_tile_manager_get_size(tile, &w, &h);
+        if (width <= 0) width = w;
+        if (height <= 0) height = h;
+    }
+    /* 即使 current_id == saved_id 也记录：读档时还需要它的 frameImportant。 */
+    table_push(table, saved_id, current_id, important, container, width, height,
+               missing);
 }
 
 static void table_add_parsed_object(tef_tile_table_t *table,
@@ -129,6 +199,10 @@ static void table_add_parsed_object(tef_tile_table_t *table,
     }
 
     int saved_id = -1;
+    int important = -1;
+    int container = -1;
+    int width = 0;
+    int height = 0;
     const char *loader = NULL;
     const char *mod = NULL;
     const char *name = NULL;
@@ -153,12 +227,25 @@ static void table_add_parsed_object(tef_tile_table_t *table,
             case TEF_SAVE_TILE_NAME:
                 name = tef_save_rd_str(&field);
                 break;
+            case TEF_SAVE_TILE_IMPORTANT:
+                important = (int)tef_save_rd_u32(&field);
+                break;
+            case TEF_SAVE_TILE_CONTAINER:
+                container = (int)tef_save_rd_u32(&field);
+                break;
+            case TEF_SAVE_TILE_WIDTH:
+                width = (int)tef_save_rd_u32(&field);
+                break;
+            case TEF_SAVE_TILE_HEIGHT:
+                height = (int)tef_save_rd_u32(&field);
+                break;
             default:
                 break;
         }
     }
 
-    table_add_entry(table, saved_id, loader, mod, name);
+    table_add_entry(table, saved_id, loader, mod, name, important, container,
+                    width, height);
 }
 
 /* 读取 <world>.tef 的 TILES 段；没有表/文件损坏时得到空表。 */
@@ -262,6 +349,17 @@ void tef_tile_save_write_seg(tef_save_wbuf_t *seg) {
                 seg, TEF_SAVE_TILE_SAVED_ID, (uint32_t)tile->runtime_id);
         tef_save_wb_tlv_u32(
                 seg, TEF_SAVE_TILE_ORIGINAL_ID, (uint32_t)tile->runtime_id);
+        tef_save_wb_tlv_u32(
+                seg, TEF_SAVE_TILE_IMPORTANT,
+                (uint32_t)tile_saved_important(tile));
+        tef_save_wb_tlv_u32(
+                seg, TEF_SAVE_TILE_CONTAINER, (uint32_t)(tile->container ? 1 : 0));
+        {
+            int w = 1, h = 1;
+            terraria_tile_manager_get_size(tile, &w, &h);
+            tef_save_wb_tlv_u32(seg, TEF_SAVE_TILE_WIDTH, (uint32_t)w);
+            tef_save_wb_tlv_u32(seg, TEF_SAVE_TILE_HEIGHT, (uint32_t)h);
+        }
         tef_save_wb_end(seg, elem);
     }
 
@@ -464,6 +562,37 @@ static int remap_world_pe(const int16_t *map, const size_t length) {
 }
 #endif /* __ANDROID__ */
 
+void tef_tile_save_fill_importance(patch_handle_t importance, int required) {
+#if !defined(__ANDROID__)
+    (void)importance;
+    (void)required;
+#else
+    if (!patchlib_is_valid(importance) || required <= 0)
+        return;
+    tef_tile_table_t table;
+    load_tile_table(&table);
+    if (table.count == 0) {
+        table_free(&table);
+        return;
+    }
+    const size_t length = patchlib_array_length(importance);
+    int filled = 0;
+    for (size_t i = 0; i < table.count; ++i) {
+        const int saved_id = table.items[i].saved_id;
+        if (table.items[i].important <= 0 || saved_id < 0 ||
+            saved_id >= required || (size_t)saved_id >= length)
+            continue;
+        unsigned char one = 1;
+        if (patchlib_array_set(importance, (size_t)saved_id, &one))
+            ++filled;
+    }
+    table_free(&table);
+    if (filled > 0)
+        TEKLOG_INFO("tef_tile_save: restored frameImportant for %d custom id(s)",
+                    filled);
+#endif
+}
+
 int tef_tile_save_required_tile_count(void) {
     int required = terraria_tile_id_get_total_count();
     if (required <= 0) {
@@ -479,6 +608,144 @@ int tef_tile_save_required_tile_count(void) {
     return required;
 }
 
+static tef_tile_remap_t *table_find_by_saved_id(tef_tile_table_t *table,
+                                                int saved_id) {
+    if (!table) {
+        return NULL;
+    }
+    for (size_t i = 0; i < table->count; ++i) {
+        if (table->items[i].saved_id == saved_id) {
+            return &table->items[i];
+        }
+    }
+    return NULL;
+}
+
+/* 缺失 Mod 的容器：整块多格图格清掉，在原位置放一个原版箱子占位。
+ *
+ * 箱子记录（含物品）在 Main.chest 里，读档时已经由原版 LoadChests 读进来了；
+ * 这里只是把「容器图格」换成原版箱子，避免降级成泥土后箱子变成孤儿，
+ * 也避免自定义 id 留在世界文件里。 */
+static int sanitize_missing_containers(tef_tile_table_t *table) {
+    bool any_missing = false;
+    for (size_t i = 0; table && i < table->count; ++i) {
+        if (table->items[i].missing) {
+            any_missing = true;
+            break;
+        }
+    }
+    if (!any_missing) {
+        return 0;
+    }
+
+    patch_handle_t main_cls = patchlib_type_get_type("Terraria", "Main");
+    patch_handle_t chest_cls = patchlib_type_get_type("Terraria", "Chest");
+    if (!patchlib_is_valid(main_cls) || !patchlib_is_valid(chest_cls)) {
+        if (patchlib_is_valid(main_cls)) patchlib_free(main_cls);
+        if (patchlib_is_valid(chest_cls)) patchlib_free(chest_cls);
+        return 0;
+    }
+
+    patch_handle_t f_chest = patchlib_type_get_field(main_cls, "chest");
+    patch_handle_t f_x = patchlib_type_get_field(chest_cls, "x");
+    patch_handle_t f_y = patchlib_type_get_field(chest_cls, "y");
+    patch_handle_t chests = PATCH_NULL;
+    if (patchlib_is_valid(f_chest)) {
+        patchlib_field_get_value(f_chest, PATCH_NULL, &chests);
+    }
+
+    int changed = 0;
+    if (patchlib_is_valid(chests) && patchlib_is_valid(f_x) &&
+        patchlib_is_valid(f_y)) {
+        const size_t count = patchlib_array_length(chests);
+        for (size_t i = 0; i < count; ++i) {
+            patch_handle_t chest = PATCH_NULL;
+            if (!patchlib_array_at(chests, i, &chest) ||
+                !patchlib_is_valid(chest)) {
+                continue;
+            }
+            int cx = 0, cy = 0;
+            patchlib_field_get_value(f_x, chest, &cx);
+            patchlib_field_get_value(f_y, chest, &cy);
+            patchlib_free(chest);
+
+            unsigned short type = 0;
+            if (!terraria_tile_manager_read_cell(cx, cy, &type, NULL, NULL,
+                                                 NULL)) {
+                continue;
+            }
+            tef_tile_remap_t *entry =
+                    table_find_by_saved_id(table, (int)type);
+            if (!entry || !entry->missing) {
+                continue;
+            }
+
+            int w = entry->width;
+            int h = entry->height;
+            if (w <= 0 || h <= 0) {
+                /* 旧伴生表没有尺寸：从 origin 向右/下数同类型图格 */
+                w = 1;
+                h = 1;
+                while (w < 32) {
+                    unsigned short t = 0;
+                    if (!terraria_tile_manager_read_cell(cx + w, cy, &t, NULL,
+                                                         NULL, NULL) ||
+                        t != (unsigned short)entry->saved_id) {
+                        break;
+                    }
+                    ++w;
+                }
+                while (h < 32) {
+                    unsigned short t = 0;
+                    if (!terraria_tile_manager_read_cell(cx, cy + h, &t, NULL,
+                                                         NULL, NULL) ||
+                        t != (unsigned short)entry->saved_id) {
+                        break;
+                    }
+                    ++h;
+                }
+            }
+            if (w > 64) w = 64;
+            if (h > 64) h = 64;
+
+            for (int dy = 0; dy < h; ++dy) {
+                for (int dx = 0; dx < w; ++dx) {
+                    unsigned short t = 0;
+                    if (!terraria_tile_manager_read_cell(cx + dx, cy + dy, &t,
+                                                         NULL, NULL, NULL)) {
+                        continue;
+                    }
+                    if (t == (unsigned short)entry->saved_id) {
+                        terraria_tile_manager_write_cell(cx + dx, cy + dy, 0, 0,
+                                                         0);
+                    }
+                }
+            }
+
+            for (int dy = 0; dy < 2; ++dy) {
+                for (int dx = 0; dx < 2; ++dx) {
+                    terraria_tile_manager_write_cell(
+                            cx + dx, cy + dy, TEF_TILE_PLACEHOLDER_CHEST,
+                            (short)(dx * 18), (short)(dy * 18));
+                }
+            }
+
+            ++changed;
+            TEKLOG_INFO("tef_tile_save: missing container tile %d at (%d,%d) "
+                        "%dx%d -> vanilla chest",
+                        entry->saved_id, cx, cy, w, h);
+        }
+    }
+
+    if (patchlib_is_valid(chests)) patchlib_free(chests);
+    if (patchlib_is_valid(f_x)) patchlib_free(f_x);
+    if (patchlib_is_valid(f_y)) patchlib_free(f_y);
+    if (patchlib_is_valid(f_chest)) patchlib_free(f_chest);
+    patchlib_free(chest_cls);
+    patchlib_free(main_cls);
+    return changed;
+}
+
 void tef_tile_save_apply_to_world(void) {
     tef_tile_table_t table;
     load_tile_table(&table);
@@ -486,6 +753,14 @@ void tef_tile_save_apply_to_world(void) {
     TEKLOG_DEBUG("tef_tile_save: LoadChests postfix, %zu remap(s), "
                  "max saved id %d",
                  table.count, table.max_saved_id);
+
+    /* 先把缺失 Mod 的容器换成原版箱子占位，再对其余自定义图格做降级重映射。 */
+    const int chests_fixed = sanitize_missing_containers(&table);
+    if (chests_fixed > 0) {
+        TEKLOG_INFO("tef_tile_save: restored %d missing container(s) as "
+                    "vanilla chest(s)",
+                    chests_fixed);
+    }
 
     if (table.count == 0) {
         /* 没有 TILES 段（旧存档 / 身份与 id 都没变）—— 保持原样即可 */
@@ -659,6 +934,10 @@ static void load_file_format_header_postfix(patch_handle_t this, void **args,
     if (patchlib_is_valid(main_cls))
         patchlib_free(main_cls);
 
+    /* 伴生表里记录的 frameImportant 优先：Mod 未加载时运行时表没有
+     * 自定义图格，靠它才能正确读取存档里的帧数据。 */
+    tef_tile_save_fill_importance(bigger, required);
+
     TEKLOG_INFO("tef_tile_save: importance %zu -> %d "
                 "(filled=%d, frameImportant=%d)",
                 length, required, filled, frame_important_added);
@@ -819,11 +1098,22 @@ static bool world_load_prefix(patch_handle_t this, void **args,
     const int count = read_world_header_tile_count(wld);
     free(wld);
 
-    if (count > terraria_tile_id_get_capacity()) {
-        TEKLOG_INFO("tef_tile_save: world header tile count = %d "
+    /* PE 的 SaveFileFormatHeader 把图格数写死成 754，世界里却可能有自定义 id，
+     * 所以头部数量不可信：必须同时看伴生表里出现过的最大自定义 id。
+     * 扩容不只是扩表，还会触发 PE 的二进制补丁（把 TileID.Count 比较立即数
+     * 改成新上限）和 TileData.TileLists 扩容；少了这一步，LoadWorldTiles 里
+     * 自定义 id 会在 GetTileDefinition 的错误日志分支里直接 SIGSEGV。 */
+    int required = count;
+    const int from_table = tef_tile_save_required_tile_count();
+    if (from_table > required) {
+        required = from_table;
+    }
+
+    if (required > terraria_tile_id_get_capacity()) {
+        TEKLOG_INFO("tef_tile_save: world tile count = %d "
                     "(capacity %d -> %d)",
-                    count, terraria_tile_id_get_capacity(), count);
-        terraria_tile_manager_resize_to(count);
+                    count, terraria_tile_id_get_capacity(), required);
+        terraria_tile_manager_resize_to(required);
         terraria_tile_manager_init_textures();
     }
     return false; /* 继续执行原函数 */
