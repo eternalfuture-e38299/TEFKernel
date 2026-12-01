@@ -41,8 +41,10 @@ typedef struct terraria_npc_ops_t {
      * 仅替换 AI；UpdateNPC 的位移、重力、帧动画和网络更新仍由原版执行。
      *
      * ai_after_vanilla = true 时：先让原版 AI（按 aiStyle）执行，再回调。
-     * 回调在服务端和客户端都会执行；需要同步的 AI 状态变化由 Mod 按原版
-     * 约定设置 netUpdate，内核不会回滚位移或逐帧强制同步。
+     * 回调在服务端和客户端都会执行。注册了 AI 的自定义 NPC 由内核自动
+     * 同步：服务端回调后若 position/velocity/life/active 发生变化，内核会
+     * 按原版语义设置 netUpdate，发包仍由原版完成；Mod 不需要自己设置。
+     * 客机上的位移以原版同步包为准。
      * @warning instance 由 hook 管理器释放，不要持有
      */
     void (*ai)(terraria_npc_handle_t *current, patch_handle_t instance);

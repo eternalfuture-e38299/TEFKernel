@@ -1217,6 +1217,120 @@ static void npc_loot_postfix(patch_handle_t this, void **args, void *result,
         h->npc_ops.on_death(h, this);
 }
 
+/* ---- 自定义 AI 的自动联机同步 ----
+ *
+ * 只要 Mod 给自定义 NPC 注册了 ai 回调，内核就自动负责同步，Mod 不需要
+ * 接触 netUpdate：
+ *   - 服务端：在回调前后比较消息 23 会携带的状态（position/velocity/
+ *     life/active），发生变化就按原版语义设置 netUpdate。
+ *   - 客机：不设置同步标记，位置以原版同步包为准。
+ *   - 单机：不做额外处理。
+ * 真正的发包仍由原版 NPC.UpdateNetworkCode 负责，内核不构造数据包。 */
+static patch_handle_t f_sync_position = PATCH_NULL;
+static patch_handle_t f_sync_velocity = PATCH_NULL;
+static patch_handle_t f_sync_life = PATCH_NULL;
+static patch_handle_t f_sync_active = PATCH_NULL;
+static patch_handle_t f_sync_ai = PATCH_NULL;
+static patch_handle_t f_sync_net_update = PATCH_NULL;
+static patch_handle_t f_sync_net_mode = PATCH_NULL;
+
+static void ensure_sync_fields(void) {
+    if (patchlib_is_valid(f_sync_net_update) &&
+        patchlib_is_valid(f_sync_net_mode))
+        return;
+    if (patchlib_is_valid(npc_class)) {
+        f_sync_position = patchlib_type_get_field(npc_class, "position");
+        f_sync_velocity = patchlib_type_get_field(npc_class, "velocity");
+        f_sync_life = patchlib_type_get_field(npc_class, "life");
+        f_sync_active = patchlib_type_get_field(npc_class, "active");
+        f_sync_ai = patchlib_type_get_field(npc_class, "ai");
+        f_sync_net_update = patchlib_type_get_field(npc_class, "netUpdate");
+    }
+    if (!patchlib_is_valid(f_sync_net_mode)) {
+        patch_handle_t main_cls = patchlib_type_get_type("Terraria", "Main");
+        if (patchlib_is_valid(main_cls)) {
+            f_sync_net_mode = patchlib_type_get_field(main_cls, "netMode");
+            patchlib_free(main_cls);
+        }
+    }
+}
+
+/* Message 23 also carries ai[0..3]. Read the four floats without allocating
+ * for every NPC every tick. */
+static void read_ai_values(patch_handle_t inst, float values[4]) {
+    memset(values, 0, sizeof(float) * 4);
+    if (!patchlib_is_valid(f_sync_ai))
+        return;
+    patch_handle_t array = PATCH_NULL;
+    patchlib_field_get_value(f_sync_ai, inst, &array);
+    if (!patchlib_is_valid(array))
+        return;
+    for (size_t i = 0; i < 4; ++i)
+        patchlib_array_at(array, i, &values[i]);
+    patchlib_free(array);
+}
+
+static int current_network_mode(void) {
+    int mode = 0;
+    if (patchlib_is_valid(f_sync_net_mode))
+        patchlib_field_get_value(f_sync_net_mode, NULL, &mode);
+    return mode;
+}
+
+static void invoke_custom_ai(terraria_npc_handle_t *h, patch_handle_t inst) {
+    if (!h || !h->npc_ops.ai)
+        return;
+    ensure_sync_fields();
+
+    if (current_network_mode() != 2) {
+        h->npc_ops.ai(h, inst);
+        return;
+    }
+
+    float before_position[2] = {0.0f, 0.0f};
+    float before_velocity[2] = {0.0f, 0.0f};
+    int before_life = 0;
+    bool before_active = false;
+    float before_ai[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (patchlib_is_valid(f_sync_position))
+        patchlib_field_get_value(f_sync_position, inst, before_position);
+    if (patchlib_is_valid(f_sync_velocity))
+        patchlib_field_get_value(f_sync_velocity, inst, before_velocity);
+    if (patchlib_is_valid(f_sync_life))
+        patchlib_field_get_value(f_sync_life, inst, &before_life);
+    if (patchlib_is_valid(f_sync_active))
+        patchlib_field_get_value(f_sync_active, inst, &before_active);
+    read_ai_values(inst, before_ai);
+
+    h->npc_ops.ai(h, inst);
+
+    float after_position[2] = {0.0f, 0.0f};
+    float after_velocity[2] = {0.0f, 0.0f};
+    int after_life = 0;
+    bool after_active = false;
+    float after_ai[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (patchlib_is_valid(f_sync_position))
+        patchlib_field_get_value(f_sync_position, inst, after_position);
+    if (patchlib_is_valid(f_sync_velocity))
+        patchlib_field_get_value(f_sync_velocity, inst, after_velocity);
+    if (patchlib_is_valid(f_sync_life))
+        patchlib_field_get_value(f_sync_life, inst, &after_life);
+    if (patchlib_is_valid(f_sync_active))
+        patchlib_field_get_value(f_sync_active, inst, &after_active);
+    read_ai_values(inst, after_ai);
+
+    const bool changed =
+            memcmp(before_position, after_position, sizeof before_position) != 0 ||
+            memcmp(before_velocity, after_velocity, sizeof before_velocity) != 0 ||
+            memcmp(before_ai, after_ai, sizeof before_ai) != 0 ||
+            before_life != after_life ||
+            before_active != after_active;
+    if (changed && patchlib_is_valid(f_sync_net_update)) {
+        bool update = true;
+        patchlib_field_set_value(f_sync_net_update, inst, &update);
+    }
+}
+
 #if defined(__ANDROID__)
 typedef void (*npc_ai_fn)(void *this);
 static npc_ai_fn g_orig_npc_ai = NULL;
@@ -1246,11 +1360,11 @@ static void npc_ai_detour(void *this) {
 
     if (h->ai_after_vanilla) {
         g_orig_npc_ai(this);
-        h->npc_ops.ai(h, this);
+        invoke_custom_ai(h, this);
         return;
     }
 
-    h->npc_ops.ai(h, this);
+    invoke_custom_ai(h, this);
 }
 #endif
 
@@ -1266,7 +1380,7 @@ static bool ai_prefix(patch_handle_t this, void **args,
     if (h->ai_after_vanilla)
         return false;
 
-    h->npc_ops.ai(h, this);
+    invoke_custom_ai(h, this);
     return true;
 }
 
@@ -1278,7 +1392,7 @@ static void ai_postfix(patch_handle_t this, void **args, void *result,
     terraria_npc_handle_t *h = custom_from_instance(this);
     if (!h || !h->npc_ops.ai || !h->ai_after_vanilla)
         return;
-    h->npc_ops.ai(h, this);
+    invoke_custom_ai(h, this);
 }
 
 /* ------------------------------------------------------------------ */
