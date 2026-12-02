@@ -12,6 +12,7 @@ CMakeUserPresets.json
 cmake-build-*
 cmake-build
 build
+dist
 tefloader/net/bin
 tefloader/net/obj
 tefloader/android-java/build
