@@ -115,7 +115,7 @@ static void clamp_stack(patch_handle_t item, int *stack) {
 }
 
 void tef_save_container_set_custom(patch_handle_t arr, size_t slot, bool is_chest,
-                              int id, int stack, int prefix) {
+                              int id, int stack, int prefix, int favorited) {
 #if defined(__ANDROID__)
   if (is_chest) {
     if (!patchlib_is_valid(g_h.m_item_ctor) || !patchlib_is_valid(g_h.m_chestitem_set_to_item)) return;
@@ -128,6 +128,10 @@ void tef_save_container_set_custom(patch_handle_t arr, size_t slot, bool is_ches
     if (prefix > 0 && patchlib_is_valid(g_h.ops.m_prefix)) {
       void *pa[1] = {&prefix};
       patchlib_method_invoke_args(g_h.ops.m_prefix, item, NULL, pa);
+    }
+    if (favorited >= 0 && patchlib_is_valid(g_h.f_item_favorited)) {
+      bool value = favorited != 0;
+      patchlib_field_set_value(g_h.f_item_favorited, item, &value);
     }
     unsigned char buf[256] = {0};
     if (!patchlib_array_at(arr, slot, buf)) { patchlib_free(item); return; }
@@ -142,6 +146,9 @@ void tef_save_container_set_custom(patch_handle_t arr, size_t slot, bool is_ches
 #endif
   patch_handle_t item = PATCH_NULL;
   if (!patchlib_array_at(arr, slot, &item) || !patchlib_is_valid(item)) return;
+  bool old_favorited = false;
+  if (favorited < 0 && patchlib_is_valid(g_h.f_item_favorited))
+    patchlib_field_get_value(g_h.f_item_favorited, item, &old_favorited);
   int iid = id;
   void *a1[1] = {&iid};
   patchlib_method_invoke_args(g_h.ops.m_net_defaults, item, NULL, a1);
@@ -150,6 +157,10 @@ void tef_save_container_set_custom(patch_handle_t arr, size_t slot, bool is_ches
   if (prefix > 0 && patchlib_is_valid(g_h.ops.m_prefix)) {
     void *pa[1] = {&prefix};
     patchlib_method_invoke_args(g_h.ops.m_prefix, item, NULL, pa);
+  }
+  if (patchlib_is_valid(g_h.f_item_favorited)) {
+    bool value = favorited < 0 ? old_favorited : favorited != 0;
+    patchlib_field_set_value(g_h.f_item_favorited, item, &value);
   }
 }
 
@@ -179,7 +190,7 @@ int tef_save_sanitize_chest(patch_handle_t chest, const int max_valid) {
     int type = 0;
     patchlib_field_get_value(g_h.ops.f_type, item, &type);
     if (type >= max_valid) {
-      tef_save_container_set_custom(items, i, true, ph_id, 1, 0);
+      tef_save_container_set_custom(items, i, true, ph_id, 1, 0, 0);
       changed++;
     }
     patchlib_free(item);
@@ -214,7 +225,7 @@ int tef_save_sanitize_bank(patch_handle_t storage, const int max_valid) {
     int type = 0;
     patchlib_field_get_value(g_h.ops.f_type, item, &type);
     if (type >= max_valid) {
-      tef_save_container_set_custom(items, i, false, ph_id, 1, 0);
+      tef_save_container_set_custom(items, i, false, ph_id, 1, 0, 0);
       changed++;
     }
     patchlib_free(item);
@@ -262,6 +273,7 @@ void tef_save_game_handles_init(void) {
   if (patchlib_is_valid(item_class)) {
     g_h.m_item_ctor = patchlib_type_get_method_by_param_count(item_class, ".ctor", 2);
     g_h.f_item_max_stack = patchlib_type_get_field(item_class, "maxStack");
+    g_h.f_item_favorited = patchlib_type_get_field(item_class, "favorited");
     patchlib_free(item_class);
   }
   patch_handle_t chestitem_class = patchlib_type_get_type("Terraria", "ChestItem");

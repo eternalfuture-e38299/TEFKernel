@@ -78,6 +78,7 @@ typedef struct {
   patch_handle_t m_chestitem_expand;
   patch_handle_t m_chestitem_set_to_item;
   patch_handle_t f_item_max_stack;
+  patch_handle_t f_item_favorited;
 } tef_save_game_handles_t;
 
 /* 单例 */
@@ -95,9 +96,9 @@ patch_handle_t tef_save_container_array(patch_handle_t player, uint8_t cont, boo
 /* 通用：取槽位 Item（勿释放） */
 patch_handle_t tef_save_container_get_item(patch_handle_t arr, size_t i, bool is_chest);
 
-/* 通用：设置槽位为自定义物品 */
+/* 通用：设置槽位为自定义物品；favorited < 0 时保留槽位原状态 */
 void tef_save_container_set_custom(patch_handle_t arr, size_t slot, bool is_chest,
-                              int id, int stack, int prefix);
+                              int id, int stack, int prefix, int favorited);
 
 /* 通用：清理箱子中越界物品（返回改动数） */
 int tef_save_sanitize_chest(patch_handle_t chest, int max_valid);

@@ -278,7 +278,7 @@ static void apply_world_item(patch_handle_t chests, const uint32_t ci, const uin
   }
 
   const int final_prefix = resolve_prefix(prefix, p_loader, p_mod, p_name);
-  tef_save_container_set_custom(items, slot, true, type, (int) stack, final_prefix);
+  tef_save_container_set_custom(items, slot, true, type, (int) stack, final_prefix, 0);
 
   patchlib_free(items);
   patchlib_free(chest);

@@ -68,6 +68,10 @@ static void write_items_seg(tef_save_wbuf_t *seg, patch_handle_t player) {
       if (patchlib_is_valid(h->ops.f_item_prefix))
         patchlib_field_get_value(h->ops.f_item_prefix, item, &prefix);
 
+      bool favorited = false;
+      if (patchlib_is_valid(h->f_item_favorited))
+        patchlib_field_get_value(h->f_item_favorited, item, &favorited);
+
       /* 过滤：
        *   - 自定义物品（type >= base）：无论有无前缀都存；
        *   - 原版物品（type < base）：只有带自定义前缀（prefix >= PrefixID.Count）才存；
@@ -124,6 +128,7 @@ static void write_items_seg(tef_save_wbuf_t *seg, patch_handle_t player) {
       tef_save_wb_tlv_str(seg, TEF_SAVE_ITEM_PREFIX_LOADER, p_loader);
       tef_save_wb_tlv_str(seg, TEF_SAVE_ITEM_PREFIX_MOD,    p_mod);
       tef_save_wb_tlv_str(seg, TEF_SAVE_ITEM_PREFIX_NAME,   p_name);
+      tef_save_wb_tlv_bool(seg, TEF_SAVE_ITEM_FAVORITED, favorited);
       tef_save_wb_end(seg, e);
 
       patchlib_free(item);
@@ -247,7 +252,8 @@ static void apply_item(patch_handle_t player,
                        const uint32_t original_id,
                        const char *loader, const char *mod, const char *name,
                        const uint32_t stack, const uint8_t prefix,
-                       const char *p_loader, const char *p_mod, const char *p_name) {
+                       const char *p_loader, const char *p_mod, const char *p_name,
+                       const int favorited) {
   bool is_chest = false;
   patch_handle_t arr = tef_save_container_array(player, cont, &is_chest);
   if (!patchlib_is_valid(arr)) return;
@@ -257,7 +263,8 @@ static void apply_item(patch_handle_t player,
   if (type <= 0) { patchlib_free(arr); return; }
 
   const int final_prefix = resolve_prefix(prefix, p_loader, p_mod, p_name);
-  tef_save_container_set_custom(arr, slot, is_chest, type, (int) stack, final_prefix);
+  tef_save_container_set_custom(arr, slot, is_chest, type, (int) stack,
+                                final_prefix, favorited);
   patchlib_free(arr);
 }
 
@@ -275,6 +282,7 @@ static void load_items_seg(tef_save_rd_t *seg, patch_handle_t player) {
 
       tef_save_rd_t os; tef_save_rd_enter(&obj, &os);
       uint8_t cont = 0, prefix = 0;
+      int favorited = -1; /* 旧伴生存档没有此字段时保留原版存档读出的状态。 */
       uint32_t slot = 0, stack = 0, original_id = 0;
       const char *loader = NULL, *mod = NULL, *name = NULL;
       const char *p_loader = NULL, *p_mod = NULL, *p_name = NULL;
@@ -293,12 +301,13 @@ static void load_items_seg(tef_save_rd_t *seg, patch_handle_t player) {
           case TEF_SAVE_ITEM_PREFIX_LOADER:   p_loader    = tef_save_rd_str(&f); break;
           case TEF_SAVE_ITEM_PREFIX_MOD:      p_mod       = tef_save_rd_str(&f); break;
           case TEF_SAVE_ITEM_PREFIX_NAME:     p_name      = tef_save_rd_str(&f); break;
+          case TEF_SAVE_ITEM_FAVORITED:       favorited   = tef_save_rd_bool(&f) ? 1 : 0; break;
           default: break;
         }
       }
       if (stack > 0)
         apply_item(player, cont, slot, original_id, loader, mod, name,
-                   stack, prefix, p_loader, p_mod, p_name);
+                   stack, prefix, p_loader, p_mod, p_name, favorited);
     }
   }
 }
