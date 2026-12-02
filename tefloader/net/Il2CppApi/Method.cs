@@ -305,7 +305,12 @@ public static class Method
         }
         catch (Exception ex)
         {
-            Logger.Error($"il2cpp_runtime_invoke error: {ex.Message}");
+            var method = Utils.IsValidGCHandle(methodPtr)
+                ? Utils.PtrToObject(methodPtr) as MethodBase
+                : null;
+            var target = Utils.IsValidGCHandle(objPtr) ? Utils.PtrToObject(objPtr) : null;
+            Logger.Error($"il2cpp_runtime_invoke error: {method?.DeclaringType?.FullName}.{method?.Name} " +
+                         $"target={target?.GetType().FullName ?? "null"}: {ex.Message}");
             return false;
         }
     }

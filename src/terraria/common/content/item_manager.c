@@ -827,6 +827,33 @@ static void get_item_name_postfix(patch_handle_t this, void **args,
     patchlib_free(arr);
 }
 
+/* 原版循环只覆盖 ItemID.Count，自定义物品需要逐个补入后置处理列表。
+ * Initialize 已建立 ItemsByType；这里再刷一次样本，与原版的延迟物品一致。 */
+static void register_items_after_normal_content_sample(void) {
+    patch_scope {
+        patch_own(item_id, patchlib_type_get_type("Terraria.ID", "ItemID"));
+        patch_own(sets, patchlib_type_get_inner_type(item_id, "Sets"));
+        if (!patchlib_is_valid(sets)) break;
+        patch_own(field, patchlib_type_get_field(
+                sets, "ItemsThatAreProcessedAfterNormalContentSample"));
+        patch_handle_t list = PATCH_NULL;
+        if (patchlib_is_valid(field))
+            patchlib_field_get_value(field, PATCH_NULL, &list);
+        if (!patchlib_is_valid(list)) break;
+        const size_t count = tefstd_vector_size(&g_terraria_item_registry);
+        int added = 0;
+        for (size_t i = 0; i < count; ++i) {
+            terraria_item_handle_t **pp = tefstd_vector_at(&g_terraria_item_registry, i);
+            if (pp && *pp && (*pp)->runtime_id >= 0) {
+                int id = (*pp)->runtime_id;
+                if (patchlib_list_add(list, &id)) added++;
+            }
+        }
+        patchlib_free(list);
+        TEKLOG_INFO("registered %d items for post-normal ContentSamples", added);
+    }
+}
+
 static void content_samples_initialize_postfix(patch_handle_t this, void **args,
                                                void *result,
                                                const patch_method_signature_t *sig_info) {
@@ -978,7 +1005,89 @@ static void content_samples_initialize_postfix(patch_handle_t this, void **args,
         }
 
         TEKLOG_INFO("registered %d custom items into ContentSamples", registered);
+        register_items_after_normal_content_sample();
     }
+}
+
+/* RebuildItemCreativeSortingIDsAfterRecipesAreSetUp 会清空整个字典，
+ * 所以必须在其 postfix 中为自定义物品重新构造排序值。 */
+static void rebuild_item_creative_sorting_postfix(
+        patch_handle_t this, void **args, void *result,
+        const patch_method_signature_t *sig_info) {
+    (void)this; (void)args; (void)result; (void)sig_info;
+    patch_scope {
+        patch_own(cs, patchlib_type_get_type("Terraria.ID", "ContentSamples"));
+        patch_own(f_sort, patchlib_type_get_field(cs, "ItemCreativeSortingId"));
+        patch_handle_t sort = PATCH_NULL;
+        if (patchlib_is_valid(f_sort))
+            patchlib_field_get_value(f_sort, PATCH_NULL, &sort);
+        patch_own(t_sort, patchlib_is_valid(f_sort)
+                ? patchlib_field_get_type_handle(f_sort) : PATCH_NULL);
+        if (!patchlib_is_valid(sort) || !patchlib_is_valid(t_sort)) {
+            patchlib_free(sort);
+            break;
+        }
+        const size_t count = tefstd_vector_size(&g_terraria_item_registry);
+        int added = 0;
+        for (size_t i = 0; i < count; ++i) {
+            terraria_item_handle_t **pp = tefstd_vector_at(&g_terraria_item_registry, i);
+            if (!pp || !*pp || (*pp)->runtime_id < 0) continue;
+            int id = (*pp)->runtime_id;
+            /* GetItemGroup 的 out 参数及值类型构造函数都会经过桌面 Mono
+             * 的不安全 runtime-invoke 路径。EverythingElse=11000，排序值 0；
+             * 使用固定回退可保证自定义物品稳定出现在创意菜单末尾。 */
+            int value[3] = { id, 11000, 0 };
+            if (patchlib_dictionary_set_value_typed(sort, t_sort, &id, value))
+                added++;
+        }
+        patchlib_free(sort);
+        TEKLOG_INFO("registered %d custom item creative sorting entries", added);
+    }
+}
+
+/* PC 的 Harmony postfix 不能安全写 out 参数，因此用 prefix 完整复刻原统计，
+ * 写完两个 out 后跳过原方法。 */
+static bool count_fully_researched_items_prefix(
+        patch_handle_t this, void **args,
+        const patch_method_signature_t *sig_info, void *result) {
+    (void)result; (void)sig_info;
+    if (!patchlib_is_valid(this) || !args || !args[0] || !args[1]) return false;
+    bool completed = false;
+    patch_scope {
+        patch_own(cls, patchlib_type_get_type("Terraria.GameContent.Creative",
+                                               "ItemsSacrificedUnlocksTracker"));
+        patch_own(m_try, patchlib_type_get_method_by_param_count(
+                cls, "TryGetSacrificeNumbers", 3));
+        if (!patchlib_is_valid(m_try)) break;
+        int researched = 0, total = 0;
+        const int base = terraria_item_id_get_count();
+        for (int id = 0; id < base; ++id) {
+            int have = 0, needed = 0;
+            bool valid = false;
+            void *try_args[3] = { &id, &have, &needed };
+            if (patchlib_method_invoke_args(m_try, this, &valid, try_args) && valid) {
+                total++;
+                if (have >= needed) researched++;
+            }
+        }
+        const size_t count = tefstd_vector_size(&g_terraria_item_registry);
+        for (size_t i = 0; i < count; ++i) {
+            terraria_item_handle_t **pp = tefstd_vector_at(&g_terraria_item_registry, i);
+            if (!pp || !*pp || (*pp)->runtime_id < 0 || (*pp)->sacrifice_count <= 0)
+                continue;
+            int id = (*pp)->runtime_id, have = 0, needed = 0;
+            bool valid = false;
+            void *try_args[3] = { &id, &have, &needed };
+            if (patchlib_method_invoke_args(m_try, this, &valid, try_args) && valid) {
+                total++;
+                if (have >= needed) researched++;
+            }
+        }
+        **(int **)args[0] = researched;
+        **(int **)args[1] = total;
+        completed = true;
+    }
+    return completed;
 }
 
 static void creative_item_sacrifices_catalog_initialize_postfix(
@@ -1323,8 +1432,10 @@ static void resize_all_class_sets(const char *ns, const char *cls,
         patch_handle_t new_array = patchlib_array_resize(array, new_size, NULL);
 
         if (patchlib_is_valid(new_array)) {
-            // 新槽按该集合默认值（原数组众数）填充，而不是 0
-            fill_new_slots_with_modal(array, new_array, len, (size_t) new_size);
+            /* ForceConsumption 是 bool?[]：自定义槽必须保持 null，表示继续走
+             * Player 的普通 consumable 判定。true/false 都会强制覆盖该判定。 */
+            if (!name || strcmp(name, "ForceConsumption") != 0)
+                fill_new_slots_with_modal(array, new_array, len, (size_t) new_size);
             patchlib_field_set_value(field, NULL, &new_array);
             if (len != (size_t) base_count)
                 TEKLOG_INFO("ItemID.Sets.%s len=%zu -> %d (near-base)",
@@ -1646,7 +1757,21 @@ void terraria_item_manager_init() {
         patchlib_install_prepost_hook(init_method,
                                       NULL, // 不需要 prefix
                                       content_samples_initialize_postfix); // postfix
+        patch_handle_t rebuild_sort = patchlib_type_get_method_by_param_count(
+                content_samples, "RebuildItemCreativeSortingIDsAfterRecipesAreSetUp", 0);
+        patchlib_install_prepost_hook(rebuild_sort, NULL,
+                                      rebuild_item_creative_sorting_postfix);
+        patchlib_free(rebuild_sort);
     }
+
+    patch_handle_t research_tracker = patchlib_type_get_type(
+            "Terraria.GameContent.Creative", "ItemsSacrificedUnlocksTracker");
+    patch_handle_t count_researched = patchlib_type_get_method_by_param_count(
+            research_tracker, "CountFullyResearchedItems", 2);
+    patchlib_install_prepost_hook(count_researched,
+                                  count_fully_researched_items_prefix, NULL);
+    patchlib_free(count_researched);
+    patchlib_free(research_tracker);
 
     patch_handle_t creative_item_sacrifices_catalog_cls = patchlib_type_get_type("Terraria.GameContent.Creative", "CreativeItemSacrificesCatalog");
     patch_handle_t creative_item_sacrifices_catalog_initialize = patchlib_type_get_method_by_param_count(creative_item_sacrifices_catalog_cls, "Initialize", 0);
@@ -2208,7 +2333,10 @@ static void force_resize_itemid_set(const char *name, const int new_size) {
             patch_handle_t new_array =
                     patchlib_array_resize(array, (size_t) new_size, NULL);
             if (patchlib_is_valid(new_array)) {
-                fill_new_slots_with_modal(array, new_array, len, (size_t) new_size);
+                /* Nullable<bool> 的默认 null 才是不覆盖原版消费逻辑。 */
+                if (strcmp(name, "ForceConsumption") != 0)
+                    fill_new_slots_with_modal(array, new_array, len,
+                                              (size_t) new_size);
                 patchlib_field_set_value(field, NULL, &new_array);
                 TEKLOG_INFO("force_resize_itemid_set: ✅ ItemID.Sets.%s (%zu -> %d)",
                             name, len, new_size);
@@ -2289,23 +2417,23 @@ static bool grow_instance_array_field(patch_handle_t field,
     if (!patchlib_is_valid(array))
         return false;
 
+    /* 桌面端 field_get_value 返回的是弱引用 GCHandle，不代表独立所有权。
+     * array 仍由实例字段持有，bigger 在写回后也归实例字段持有；释放它们会
+     * 让 Harmony/Mono 返回托管代码时再次校验已释放句柄，进而在
+     * mono_gchandle_is_in_domain 崩溃。这里两个句柄都不能 free。 */
     const size_t len = patchlib_array_length(array);
-    if (len >= (size_t) new_size) {
-        patchlib_free(array);
+    if (len >= (size_t) new_size)
         return false;
-    }
 
     bool ok = false;
     patch_handle_t bigger = patchlib_array_resize(array, (size_t) new_size, NULL);
     if (patchlib_is_valid(bigger)) {
         patchlib_field_set_value(field, instance, &bigger);
         TEKLOG_INFO("%s: %zu -> %d", label, len, new_size);
-        patchlib_free(bigger);
         ok = true;
     } else {
         TEKLOG_WARN("%s: grow failed (len=%zu need=%d)", label, len, new_size);
     }
-    patchlib_free(array);
     return ok;
 }
 
@@ -2394,6 +2522,20 @@ static void emergency_stacking_group_lookup_postfix(
     g_emergency_group_lookup_checked = true;
     TEKLOG_INFO("emergency stacking: GroupLookup %zu -> %d (default group)",
                 len, need);
+}
+
+/* FitsFilter 入口也要自愈：创意 UI 可能在 Mod 分配物品 ID 之前就创建
+ * MiscFallback，此时 ctor postfix 看到的仍是旧 Count，之后研究物品再筛
+ * 选会直接在原版的 _fitsFilterByItemType[entry.type] 处越界。 */
+static bool misc_fallback_fits_prefix(patch_handle_t this, void **args,
+                                      const patch_method_signature_t *sig_info,
+                                      void *result) {
+    (void)args; (void)result; (void)sig_info;
+    if (patchlib_is_valid(this))
+        grow_instance_array_field(f_misc_fallback_fits, this,
+                                  terraria_item_manager_get_count(),
+                                  "ItemFilters.MiscFallback._fitsFilterByItemType");
+    return false;
 }
 
 /* ItemFilters.MiscFallback..ctor postfix：
@@ -2494,6 +2636,12 @@ static void install_instance_item_array_hooks(void) {
                 g_misc_fallback_class = misc;
                 f_misc_fallback_fits = patchlib_type_get_field(
                         misc, "_fitsFilterByItemType");
+                patch_handle_t fits = patchlib_type_get_method_by_param_count(
+                        misc, "FitsFilter", 1);
+                if (patchlib_is_valid(fits)) {
+                    patchlib_install_prepost_hook(fits, misc_fallback_fits_prefix, NULL);
+                    patchlib_free(fits);
+                }
                 patch_handle_t ctor =
                         patchlib_type_get_method_by_param_count(misc, ".ctor", 1);
                 if (patchlib_is_valid(ctor)) {

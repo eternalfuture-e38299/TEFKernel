@@ -23,6 +23,7 @@
 #include "patchlib/field.h"
 #include "patchlib/method.h"
 #include "patchlib/struct/array.h"
+#include "patchlib/struct/dictionary.h"
 #include "patchlib/type.h"
 #include "patchlib/il2cpp_api.h"
 #include "terraria/asset.h"
@@ -1205,6 +1206,61 @@ static void ai_postfix(patch_handle_t this, void **args, void *result,
     h->projectile_ops.ai(h, this);
 }
 
+/* ContentSamples.Initialize 会先 Clear 再只枚举原版 id。 */
+static void content_samples_initialize_postfix(
+        patch_handle_t this, void **args, void *result,
+        const patch_method_signature_t *sig_info) {
+    (void)this; (void)args; (void)result; (void)sig_info;
+    patch_handle_t cs = patchlib_type_get_type("Terraria.ID", "ContentSamples");
+    patch_handle_t field = patchlib_is_valid(cs)
+            ? patchlib_type_get_field(cs, "ProjectilesByType") : PATCH_NULL;
+    patch_handle_t dict = PATCH_NULL;
+    if (patchlib_is_valid(field))
+        patchlib_field_get_value(field, PATCH_NULL, &dict);
+    patch_handle_t dict_type = patchlib_is_valid(field)
+            ? patchlib_field_get_type_handle(field) : PATCH_NULL;
+    patch_handle_t ctor = patchlib_type_get_method_by_param_count(
+            projectile_class, ".ctor", 0);
+    int added = 0;
+    if (patchlib_is_valid(dict) && patchlib_is_valid(dict_type) &&
+        patchlib_is_valid(ctor)) {
+        const size_t count = tefstd_vector_size(&g_terraria_projectile_registry);
+        for (size_t i = 0; i < count; ++i) {
+            terraria_projectile_handle_t **pp =
+                    tefstd_vector_at(&g_terraria_projectile_registry, i);
+            if (!pp || !*pp || (*pp)->runtime_id < 0) continue;
+            int id = (*pp)->runtime_id;
+            patch_handle_t projectile = PATCH_NULL;
+            patch_handle_t set_defaults = patchlib_type_get_method_by_param_count(
+                    projectile_class, "SetDefaults", 1);
+            if (patchlib_constructor_invoke(ctor, &projectile, NULL) &&
+                patchlib_is_valid(projectile)) {
+                void *set_args[1] = { &id };
+                patchlib_method_invoke_args(set_defaults, projectile, PATCH_NULL, set_args);
+                if (patchlib_dictionary_set_value_typed(dict, dict_type, &id, &projectile))
+                    added++;
+            }
+            patchlib_free(set_defaults);
+            patchlib_free(projectile);
+        }
+    }
+    patchlib_free(ctor);
+    patchlib_free(dict);
+    patchlib_free(dict_type);
+    patchlib_free(field);
+    patchlib_free(cs);
+    TEKLOG_INFO("registered %d custom projectiles into ContentSamples", added);
+}
+
+#if !__ANDROID__
+/* AssetInitializer.LoadTextures 会重建整个 Projectile 数组。 */
+static void load_textures_postfix(patch_handle_t this, void **args, void *result,
+                                  const patch_method_signature_t *sig_info) {
+    (void)this; (void)args; (void)result; (void)sig_info;
+    terraria_projectile_manager_init_texture2d();
+}
+#endif
+
 /* ------------------------------------------------------------------ */
 /* 生命周期                                                            */
 /* ------------------------------------------------------------------ */
@@ -1351,6 +1407,29 @@ void terraria_projectile_manager_init() {
         f_proj_name_cache = patchlib_type_get_field(lang_cls, "_projectileNameCache");
         patchlib_free(lang_cls);
     }
+
+    patch_handle_t cs = patchlib_type_get_type("Terraria.ID", "ContentSamples");
+    if (patchlib_is_valid(cs)) {
+        patch_handle_t initialize = patchlib_type_get_method_by_param_count(
+                cs, "Initialize", 0);
+        if (patchlib_is_valid(initialize))
+            patchlib_install_prepost_hook(initialize, NULL,
+                                          content_samples_initialize_postfix);
+        patchlib_free(initialize);
+        patchlib_free(cs);
+    }
+#if !__ANDROID__
+    patch_handle_t asset_initializer = patchlib_type_get_type(
+            "Terraria.Initializers", "AssetInitializer");
+    if (patchlib_is_valid(asset_initializer)) {
+        patch_handle_t load_textures = patchlib_type_get_method_by_param_count(
+                asset_initializer, "LoadTextures", 1);
+        if (patchlib_is_valid(load_textures))
+            patchlib_install_prepost_hook(load_textures, NULL, load_textures_postfix);
+        patchlib_free(load_textures);
+        patchlib_free(asset_initializer);
+    }
+#endif
 
     TEKLOG_INFO("projectile: init done (base=%d, custom=%zu)",
                 terraria_projectile_id_get_count(),

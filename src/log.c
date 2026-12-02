@@ -712,6 +712,12 @@ void tefkernel_log_crash_printf(const tefkernel_log_level_t level, const char *f
 
 #if ANDROID_PLATFORM
     __android_log_write(get_android_log_level(level), ANDROID_LOG_TAG, buf);
+#else
+    /* 崩溃时日志线程可能已退出或正持有锁，因此不能重新入队；但控制台
+     * 也必须保留诊断信息。stderr 与文件一样使用 async-signal-safe write。 */
+    const int console_fd = tef_file_fileno(stderr);
+    if (console_fd >= 0)
+        (void) !tef_file_write(console_fd, buf, (size_t) n);
 #endif
     const int fd = g_log_ctx.log_fd;
     if (fd >= 0) {
