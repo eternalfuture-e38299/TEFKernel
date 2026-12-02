@@ -183,12 +183,9 @@ bool terraria_npc_manager_register_npc(terraria_npc_handle_t *npc_handle) {
                    npc_handle->parent_modloader_id) == 0 &&
             strcmp((*existing)->parent_id, npc_handle->parent_id) == 0 &&
             strcmp((*existing)->internal_name, npc_handle->internal_name) == 0) {
-            npc_handle->runtime_id = (*existing)->runtime_id;
-            *existing = npc_handle;
-            TEKLOG_INFO("npc re-registered: %s.%s id=%d",
-                        npc_handle->parent_id, npc_handle->internal_name,
-                        npc_handle->runtime_id);
-            return true;
+            TEKLOG_ERROR("duplicate npc registration rejected: %s.%s",
+                         npc_handle->parent_id, npc_handle->internal_name);
+            return false;
         }
     }
 

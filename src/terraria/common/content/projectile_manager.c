@@ -183,14 +183,10 @@ bool terraria_projectile_manager_register_projectile(
             strcmp((*existing)->parent_id, projectile_handle->parent_id) == 0 &&
             strcmp((*existing)->internal_name,
                    projectile_handle->internal_name) == 0) {
-            /* 热重载：替换句柄，保留 runtime_id */
-            projectile_handle->runtime_id = (*existing)->runtime_id;
-            *existing = projectile_handle;
-            TEKLOG_INFO("projectile re-registered (hot reload): %s.%s id=%d",
-                        projectile_handle->parent_id,
-                        projectile_handle->internal_name,
-                        projectile_handle->runtime_id);
-            return true;
+            TEKLOG_ERROR("duplicate projectile registration rejected: %s.%s",
+                         projectile_handle->parent_id,
+                         projectile_handle->internal_name);
+            return false;
         }
     }
 

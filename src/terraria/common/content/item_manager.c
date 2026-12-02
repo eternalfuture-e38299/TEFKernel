@@ -1860,15 +1860,10 @@ bool terraria_item_manager_register_item(terraria_item_handle_t *item_handle) {
                    item_handle->parent_modloader_id) == 0 &&
             strcmp((*existing)->parent_id, item_handle->parent_id) == 0 &&
             strcmp((*existing)->internal_name, item_handle->internal_name) == 0) {
-            // 热重载：同一 Mod 再次注册同名物品。用新句柄替换旧句柄，并保留
-            // 已分配的 runtime_id。
-            item_handle->runtime_id = (*existing)->runtime_id;
-            *existing = item_handle;
-            TEKLOG_INFO("item re-registered (hot reload): %s.%s id=%d",
-                        item_handle->parent_id ? item_handle->parent_id : "?",
-                        item_handle->internal_name ? item_handle->internal_name : "?",
-                        item_handle->runtime_id);
-            return true;
+            TEKLOG_ERROR("duplicate item registration rejected: %s.%s",
+                         item_handle->parent_id ? item_handle->parent_id : "?",
+                         item_handle->internal_name ? item_handle->internal_name : "?");
+            return false;
         }
     }
 

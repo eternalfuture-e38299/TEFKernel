@@ -116,11 +116,9 @@ bool terraria_prefix_manager_register_prefix(terraria_prefix_handle_t *prefix_ha
         if (strcmp((*ex)->parent_modloader_id, prefix_handle->parent_modloader_id) == 0 &&
             strcmp((*ex)->parent_id, prefix_handle->parent_id) == 0 &&
             strcmp((*ex)->internal_name, prefix_handle->internal_name) == 0) {
-            prefix_handle->runtime_id = (*ex)->runtime_id;
-            *ex = prefix_handle;
-            TEKLOG_INFO("prefix re-registered: %s.%s id=%d",
-                        prefix_handle->parent_id, prefix_handle->internal_name, prefix_handle->runtime_id);
-            return true;
+            TEKLOG_ERROR("duplicate prefix registration rejected: %s.%s",
+                         prefix_handle->parent_id, prefix_handle->internal_name);
+            return false;
         }
     }
 

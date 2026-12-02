@@ -1510,9 +1510,9 @@ bool terraria_tile_manager_register_tile(terraria_tile_handle_t *tile) {
         }
 
         if (tiles_match(*existing_ptr, tile)) {
-            tile->runtime_id = (*existing_ptr)->runtime_id;
-            *existing_ptr = tile;
-            return true;
+            TEKLOG_ERROR("duplicate tile registration rejected: %s.%s",
+                         tile->parent_id, tile->internal_name);
+            return false;
         }
     }
 
