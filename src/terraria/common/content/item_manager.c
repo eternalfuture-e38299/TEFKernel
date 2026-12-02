@@ -1045,6 +1045,7 @@ static void rebuild_item_creative_sorting_postfix(
     }
 }
 
+#if !defined(__ANDROID__)
 /* PC 的 Harmony postfix 不能安全写 out 参数，因此用 prefix 完整复刻原统计，
  * 写完两个 out 后跳过原方法。 */
 static bool count_fully_researched_items_prefix(
@@ -1089,6 +1090,7 @@ static bool count_fully_researched_items_prefix(
     }
     return completed;
 }
+#endif
 
 static void creative_item_sacrifices_catalog_initialize_postfix(
         patch_handle_t this, void **args, void *result,
@@ -1764,6 +1766,9 @@ void terraria_item_manager_init() {
         patchlib_free(rebuild_sort);
     }
 
+#if !defined(__ANDROID__)
+    /* 手机端没有研究菜单；保留原版统计即可。Android 的 libil2cpp 直接
+     * ABI 在带多个 out 参数的研究查询上会崩溃，不能复用桌面 prefix。 */
     patch_handle_t research_tracker = patchlib_type_get_type(
             "Terraria.GameContent.Creative", "ItemsSacrificedUnlocksTracker");
     patch_handle_t count_researched = patchlib_type_get_method_by_param_count(
@@ -1772,6 +1777,7 @@ void terraria_item_manager_init() {
                                   count_fully_researched_items_prefix, NULL);
     patchlib_free(count_researched);
     patchlib_free(research_tracker);
+#endif
 
     patch_handle_t creative_item_sacrifices_catalog_cls = patchlib_type_get_type("Terraria.GameContent.Creative", "CreativeItemSacrificesCatalog");
     patch_handle_t creative_item_sacrifices_catalog_initialize = patchlib_type_get_method_by_param_count(creative_item_sacrifices_catalog_cls, "Initialize", 0);
