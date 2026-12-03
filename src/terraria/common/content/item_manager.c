@@ -217,7 +217,9 @@ static patch_handle_t f_texture_item_flame = PATCH_NULL;
 
 static patch_handle_t f_item_name_cache = PATCH_NULL;
 static patch_handle_t f_item_tooltip_cache = PATCH_NULL;
-static patch_handle_t f_item_sorting_whitelists = PATCH_NULL; // ItemSorting._layerWhiteLists
+static patch_handle_t f_item_sorting_whitelists = PATCH_NULL;
+static patch_handle_t f_item_sorting_layer_indexes = PATCH_NULL;
+static patch_handle_t f_item_sorting_layer_count = PATCH_NULL;
 
 /* 实例级/懒加载的「按物品 type 索引」数组。
  * 这些字段句柄长期缓存，所属 class 句柄绝对不能提前释放（桌面 Mono 上
@@ -1736,6 +1738,32 @@ static void setup_white_lists_postfix(patch_handle_t this, void **args,
     (void) result;
     (void) sig_info;
     inject_sorting_whitelists();
+
+    /* SetupWhiteLists 只给原版物品写索引；扩容新槽默认是 0，会被快速
+     * 堆叠误判成最高优先级。自定义物品统一落到最后的兜底层。 */
+    if (!patchlib_is_valid(f_item_sorting_layer_indexes) ||
+        !patchlib_is_valid(f_item_sorting_layer_count))
+        return;
+    patch_handle_t indexes = PATCH_NULL;
+    int layer_count = 0;
+    patchlib_field_get_value(f_item_sorting_layer_indexes, PATCH_NULL, &indexes);
+    patchlib_field_get_value(f_item_sorting_layer_count, PATCH_NULL, &layer_count);
+    if (!patchlib_is_valid(indexes) || layer_count <= 0) {
+        if (patchlib_is_valid(indexes))
+            patchlib_free(indexes);
+        return;
+    }
+    const int fallback = layer_count - 1;
+    const size_t length = patchlib_array_length(indexes);
+    for (size_t i = 0; i < tefstd_vector_size(&g_terraria_item_registry); ++i) {
+        terraria_item_handle_t **pp =
+                tefstd_vector_at(&g_terraria_item_registry, i);
+        if (pp && *pp && (*pp)->runtime_id >= 0 &&
+            (size_t) (*pp)->runtime_id < length)
+            patchlib_array_set(indexes, (size_t) (*pp)->runtime_id,
+                               (void *) &fallback);
+    }
+    patchlib_free(indexes);
 }
 
 void terraria_item_manager_init() {
@@ -1899,6 +1927,10 @@ void terraria_item_manager_init() {
     if (patchlib_is_valid(item_sorting_cls)) {
         f_item_sorting_whitelists =
                 patchlib_type_get_field(item_sorting_cls, "_layerWhiteLists");
+        f_item_sorting_layer_indexes = patchlib_type_get_field(
+                item_sorting_cls, "_layerIndexForItemType");
+        f_item_sorting_layer_count =
+                patchlib_type_get_field(item_sorting_cls, "_layerCount");
         patch_handle_t setup_white_lists = patchlib_type_get_method_by_param_count(
                 item_sorting_cls, "SetupWhiteLists", 0);
         if (patchlib_is_valid(setup_white_lists)) {

@@ -104,6 +104,10 @@ static float g_move_vy = 0.0f;
 static patch_handle_t f_main_players = PATCH_NULL;  // Main.player (Player[])
 static patch_handle_t f_owned_counts = PATCH_NULL;  // Player.ownedProjectileCounts (int[])
 static patch_handle_t f_proj_frames = PATCH_NULL;   // Main.projFrames (int[])
+static patch_handle_t f_proj_hook = PATCH_NULL;     // Main.projHook (bool[])
+static patch_handle_t f_proj_hostile = PATCH_NULL;  // Main.projHostile (bool[])
+static patch_handle_t f_ai_style = PATCH_NULL;      // Projectile.aiStyle (int)
+static patch_handle_t f_hostile = PATCH_NULL;       // Projectile.hostile (bool)
 
 /* Projectile.perIDStaticNPCImmunity 是按 type 索引的二维表，见
  * clamp_static_immunity_identity()。 */
@@ -551,13 +555,19 @@ void terraria_projectile_manager_resize() {
             continue;
         if (i == 0 && !patchlib_is_valid(f_proj_frames))
             f_proj_frames = field;   /* 保留句柄给帧图写入用 */
+        else if (i == 2 && !patchlib_is_valid(f_proj_hook))
+            f_proj_hook = field;
+        else if (i == 3 && !patchlib_is_valid(f_proj_hostile))
+            f_proj_hostile = field;
         if (i == 0)
             resize_static_array(field, main_fields[i], base, new_size, false, 1,
                                 true);
         else
             resize_static_array(field, main_fields[i], base, new_size, true, 0,
                                 false);
-        if (!(i == 0 && patchlib_is_valid(f_proj_frames) && f_proj_frames == field))
+        if (!((i == 0 && f_proj_frames == field) ||
+              (i == 2 && f_proj_hook == field) ||
+              (i == 3 && f_proj_hostile == field)))
             patchlib_free(field);
     }
 
@@ -937,6 +947,37 @@ static void set_defaults_postfix(patch_handle_t this, void **args, void *result,
     if (pp && *pp && (*pp)->projectile_ops.set_defaults)
         (*pp)->projectile_ops.set_defaults(*pp, this);
 
+    /* Main.Initialize 只遍历原版 ProjectileID.Count。按自定义默认值补上
+     * 同等的静态分类，供钩爪识别与联机敌对弹幕校验使用。 */
+    int ai_style = 0;
+    bool hostile = false;
+    if (patchlib_is_valid(f_ai_style))
+        patchlib_field_get_value(f_ai_style, this, &ai_style);
+    if (patchlib_is_valid(f_hostile))
+        patchlib_field_get_value(f_hostile, this, &hostile);
+    patch_handle_t classification = PATCH_NULL;
+    if (ai_style == 7 && patchlib_is_valid(f_proj_hook)) {
+        patchlib_field_get_value(f_proj_hook, PATCH_NULL, &classification);
+        if (patchlib_is_valid(classification) &&
+            (size_t) type < patchlib_array_length(classification)) {
+            const bool value = true;
+            patchlib_array_set(classification, (size_t) type, (void *) &value);
+        }
+        if (patchlib_is_valid(classification))
+            patchlib_free(classification);
+    }
+    classification = PATCH_NULL;
+    if (hostile && patchlib_is_valid(f_proj_hostile)) {
+        patchlib_field_get_value(f_proj_hostile, PATCH_NULL, &classification);
+        if (patchlib_is_valid(classification) &&
+            (size_t) type < patchlib_array_length(classification)) {
+            const bool value = true;
+            patchlib_array_set(classification, (size_t) type, (void *) &value);
+        }
+        if (patchlib_is_valid(classification))
+            patchlib_free(classification);
+    }
+
     /* 扩展可能在 set_defaults 里打开 usesIDStaticNPCImmunity / 改写
      * immunityIdentity，这里（回调之后）再兜一次（见函数注释）。 */
     clamp_static_immunity_identity(this);
@@ -1283,6 +1324,8 @@ void terraria_projectile_manager_init() {
     }
 #endif
     f_active = patchlib_type_get_field(projectile_class, "active");
+    f_ai_style = patchlib_type_get_field(projectile_class, "aiStyle");
+    f_hostile = patchlib_type_get_field(projectile_class, "hostile");
 
     /* perIDStaticNPCImmunity 的兜底（二维表无法扩容，见
      * clamp_static_immunity_identity） */
