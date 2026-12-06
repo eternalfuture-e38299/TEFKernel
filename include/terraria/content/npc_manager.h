@@ -182,7 +182,7 @@ typedef struct terraria_npc_town_config_t {
     size_t dialogue_count;
     const terraria_npc_shop_offer_t *shop;
     size_t shop_count;
-    /* 单人世界验房后调用。空回调表示不自然入住。 */
+    /* 单人世界定期计算到访资格时调用。空回调表示不加入原版候选表。 */
     bool (*can_move_in)(terraria_npc_handle_t *npc);
 } terraria_npc_town_config_t;
 

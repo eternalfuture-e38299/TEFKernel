@@ -4,6 +4,7 @@
 #include "terraria/content/npc_manager.h"
 
 void npc_town_init(void);
+void npc_town_resize_candidates(int vanilla_count, int total);
 void npc_town_destroy(void);
 void npc_town_forget(terraria_npc_handle_t *npc);
 void npc_town_apply_defaults(terraria_npc_handle_t *npc, patch_handle_t instance);

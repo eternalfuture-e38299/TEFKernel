@@ -192,8 +192,10 @@ static int compare_uptr(const void *left, const void *right) {
     return (a > b) - (a < b);
 }
 
+typedef bool (*method_filter_t)(const char *, const char *, const char *);
+
 static method_range_t *collect_methods(
-        void *il2cpp_handle, size_t *out_count) {
+        void *il2cpp_handle, method_filter_t filter, size_t *out_count) {
     image_class_count_t image_class_count =
             (image_class_count_t)xdl_sym(
                     il2cpp_handle,
@@ -293,9 +295,7 @@ static method_range_t *collect_methods(
                 }
                 all_starts[all_count++] = normalized;
 
-                if (!is_tile_related_method(
-                            namespace_name, class_name,
-                            method_name)) {
+                if (!filter(namespace_name, class_name, method_name)) {
                     continue;
                 }
 
@@ -400,7 +400,7 @@ void terraria_tile_pe_patch_apply(int vanilla_count,
 
     size_t method_count = 0;
     method_range_t *methods =
-            collect_methods(g_il2cpp_handle, &method_count);
+            collect_methods(g_il2cpp_handle, is_tile_related_method, &method_count);
 
     if (!methods) {
         TEKLOG_WARN("tile PE: failed to enumerate IL2CPP methods");
@@ -434,4 +434,73 @@ void terraria_tile_pe_patch_apply(int vanilla_count,
             "tile PE: automatic scan complete, %zu methods, "
             "%d check(s), upper bound %d",
             method_count, patched, total_tiles);
+}
+
+static bool is_town_candidate_method(const char *ns, const char *klass,
+                                     const char *method) {
+    return ns && klass && method && strcmp(ns, "Terraria") == 0 &&
+           strcmp(klass, "WorldGen") == 0 &&
+           strcmp(method, "IsThereASpawnablePrioritizedTownNPC") == 0;
+}
+
+/* PE 1.4.6 把数组数据区的 0x20 偏移合进了遍历计数。
+ * 只接受同寄存器的 ADD / CMP / B.NE，以及方法内的回跳。 */
+static uintptr_t find_town_candidate_bound(const method_range_t *method, unsigned bound) {
+    uintptr_t match = 0;
+    for (uintptr_t pc = method->start + 4; pc + 8 <= method->end; pc += 4) {
+        uint32_t code[3];
+        memcpy(code, (const void *)(pc - 4), sizeof(code));
+        const unsigned reg = (code[1] >> 5) & 31u;
+        if (reg == 31 || code[0] != (0x91000400u | (reg << 5) | reg) ||
+            code[1] != (0xf100001fu | (bound << 10) | (reg << 5)) ||
+            (code[2] & 0xff00001fu) != 0x54000001u)
+            continue;
+        const unsigned branch = (code[2] >> 5) & 0x7ffffu;
+        if (!(branch & 0x40000u) || branch >= 0x7fffeu ||
+            (0x80000u - branch) * 4u > pc + 4 - method->start)
+            continue;
+        if (match)
+            return 0;
+        match = pc;
+    }
+    return match;
+}
+
+bool terraria_town_pe_patch_candidates(int vanilla_count, int total) {
+    static uintptr_t address;
+    static int applied;
+    enum { ARRAY_DATA_OFFSET = 0x20 };
+    if (total <= vanilla_count || vanilla_count <= 0 || total > 0xfff - ARRAY_DATA_OFFSET)
+        return false;
+    if (applied == total)
+        return true;
+
+    if (!address) {
+        if (!g_il2cpp_handle)
+            g_il2cpp_handle = xdl_open("libil2cpp.so", XDL_DEFAULT);
+        if (!g_il2cpp_handle)
+            return false;
+
+        size_t count = 0;
+        method_range_t *methods = collect_methods(g_il2cpp_handle, is_town_candidate_method, &count);
+        if (methods && count == 1)
+            address = find_town_candidate_bound(&methods[0], (unsigned)vanilla_count + ARRAY_DATA_OFFSET);
+        free(methods);
+        if (!address) {
+            TEKLOG_WARN("城镇 NPC：找不到唯一的 PE 候选循环边界");
+            return false;
+        }
+        applied = vanilla_count;
+    }
+
+    uint32_t compare;
+    memcpy(&compare, (const void *)address, sizeof(compare));
+    if (((compare >> 10) & 0xfff) != (unsigned)applied + ARRAY_DATA_OFFSET)
+        return false;
+    compare = (compare & ~(0xfffu << 10)) | (((uint32_t)total + ARRAY_DATA_OFFSET) << 10);
+    if (!write_executable(address, &compare, sizeof(compare)))
+        return false;
+    applied = total;
+    TEKLOG_INFO("城镇 NPC：PE 原版候选循环扩到 %d", total);
+    return true;
 }

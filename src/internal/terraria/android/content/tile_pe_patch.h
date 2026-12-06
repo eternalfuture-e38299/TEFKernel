@@ -26,6 +26,9 @@ bool terraria_tile_pe_patch_init(void);
  */
 void terraria_tile_pe_patch_apply(int vanilla_count, int total_tiles);
 
+/* 与图格共用 IL2CPP 方法边界扫描，单独匹配城镇 NPC 候选循环。 */
+bool terraria_town_pe_patch_candidates(int vanilla_count, int total);
+
 #ifdef __cplusplus
 }
 #endif

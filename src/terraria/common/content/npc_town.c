@@ -1,11 +1,13 @@
 /* 城镇 NPC 的对话、原生商店和入住扩展。 */
 #include "internal/terraria/content/npc_town.h"
+#include "internal/terraria/content/npc_manager.h"
 #include "internal/log.h"
 #include "patchlib/field.h"
 #include "patchlib/method.h"
 #include "patchlib/struct/array.h"
 #include "patchlib/struct/string.h"
 #if defined(__ANDROID__)
+#include "internal/terraria/android/content/tile_pe_patch.h"
 #include "patchlib/il2cpp_api.h"
 #include "patchlib/struct/list.h"
 #endif
@@ -18,6 +20,7 @@ enum {
     TOWN_SHOP_SLOT = 99, /* 1.4.6 原版商店使用 1–25，表容量为 100。 */
     MAX_TOWN_OFFERS = 40,
     TOWN_SPAWN_SUCCESS = 1,
+    TOWN_RELOCATED_HOMELESS = 2,
     TOWN_HOUSE_NO_SPAWN = 5,
 };
 
@@ -25,16 +28,23 @@ typedef struct {
     terraria_npc_handle_t *npc;
     terraria_npc_town_config_t config;
     size_t next_line;
+    int reported_priority;
+    int reported_room_result;
 } town_entry_t;
 
 static tefstd_vector_t towns, handles, hooks;
 static bool ready, chat_ready, shop_ready, arrival_ready;
 static short vanilla_items;
 static patch_handle_t f_type, f_active, f_town, f_friendly, f_homeless;
-static patch_handle_t f_home_x, f_home_y, f_homeless_despawn, f_net_update;
-static patch_handle_t f_npcs, f_net_mode, f_day, f_eclipse, m_game_menu;
-static patch_handle_t f_room_score, f_best_x, f_best_y, f_category;
-static patch_handle_t m_score_room, m_occupied, m_any_npcs;
+static patch_handle_t f_npcs, f_net_mode, f_category;
+static patch_handle_t f_day_time, f_eclipse, f_invasion_type;
+static patch_handle_t f_candidates, f_prioritized, f_spawn_timer, m_any_npcs, m_spawn_town;
+static patch_handle_t f_best_x, f_best_y, m_select_town;
+static patch_handle_t f_room_manager, f_has_room, f_is_town_pet;
+#if !defined(__ANDROID__)
+static patch_handle_t f_npc_count;
+#endif
+static int candidate_limit;
 static patch_handle_t f_stock, f_price, f_shop_item, m_defaults;
 static patch_handle_t m_local_player, f_main_instance, m_open_shop, m_set_shop;
 #if defined(__ANDROID__)
@@ -43,11 +53,11 @@ static patch_handle_t f_gui, f_pages, m_page_selected, m_open_pages, f_option_co
 static patch_handle_t f_price_adjustment, f_happiness;
 static patch_handle_t m_mouse_world, m_inventory_open, f_position, f_width, f_height;
 #else
-static patch_handle_t m_talk, f_action_index, f_game_menu, f_shops;
+static patch_handle_t m_talk, f_action_index, f_shops;
 #endif
 static _Thread_local const terraria_npc_town_config_t *opening_shop;
 static _Thread_local bool stocked;
-static _Thread_local unsigned nearby_scan_depth;
+static _Thread_local int spawn_timer_before;
 
 static town_entry_t *find_town(const terraria_npc_handle_t *npc) {
     if (!npc)
@@ -433,103 +443,185 @@ static bool room_compatibility_prefix(patch_handle_t manager, void **args,
     return true;
 }
 
-static bool move_into_room(int id) {
-    int ignored = -1;
-    patch_handle_t feedback = PATCH_NULL;
-    void *score_args[] = {&ignored, &id, &feedback};
-    if (!patchlib_method_invoke_args(m_score_room, PATCH_NULL, NULL, score_args) ||
-        read_int(f_room_score, PATCH_NULL) <= 0)
-        return false;
-    int x = read_int(f_best_x, PATCH_NULL), y = read_int(f_best_y, PATCH_NULL);
-    uint64_t occupied = 1;
-    void *occupied_args[] = {&x, &y, &id};
-    if (x <= 0 || y <= 0 ||
-        !patchlib_method_invoke_args(m_occupied, PATCH_NULL, &occupied, occupied_args) || occupied)
-        return false;
-
-    const int index = terraria_npc_manager_spawn(id, x * 16.0f + 8, y * 16.0f - 24);
-    patch_handle_t array = read_object(f_npcs, PATCH_NULL);
-    patch_handle_t npc = array_object_at(array, index);
-    bool arrived = npc && npc_type(npc) == id && read_bool(f_active, npc);
-    if (arrived) {
-        bool no = false, yes = true;
-        patchlib_field_set_value(f_home_x, npc, &x);
-        patchlib_field_set_value(f_home_y, npc, &y);
-        patchlib_field_set_value(f_homeless, npc, &no);
-        patchlib_field_set_value(f_homeless_despawn, npc, &no);
-        patchlib_field_set_value(f_net_update, npc, &yes);
-        TEKLOG_INFO("城镇 NPC %d 入住 (%d, %d)", id, x, y);
-    }
-    patchlib_free(npc);
-    patchlib_free(array);
-    return arrived;
-}
-
-static bool nearby_scan_prefix(patch_handle_t world, void **args,
-                                const patch_method_signature_t *sig, void *result) {
-    (void)world;
+/* 只在原版计时器完成一轮重算后补录候选，与 tModLoader 的注入点一致。 */
+static bool candidate_update_prefix(patch_handle_t main, void **args,
+                                    const patch_method_signature_t *sig, void *result) {
+    (void)main;
     (void)args;
     (void)sig;
     (void)result;
-    ++nearby_scan_depth;
+    spawn_timer_before = read_int(f_spawn_timer, PATCH_NULL);
     return false;
 }
 
-static void nearby_scan_postfix(patch_handle_t world, void **args, void *result,
-                                const patch_method_signature_t *sig) {
-    (void)world;
+static void candidate_update_postfix(patch_handle_t main, void **args, void *result,
+                                     const patch_method_signature_t *sig) {
+    (void)main;
     (void)args;
     (void)result;
     (void)sig;
-    if (nearby_scan_depth)
-        --nearby_scan_depth;
+    if (!candidate_limit || spawn_timer_before <= 0 ||
+        read_int(f_spawn_timer, PATCH_NULL) != 0 || read_int(f_net_mode, PATCH_NULL) != 0)
+        return;
+
+    if (!terraria_npc_manager_ensure_town_rooms(candidate_limit))
+        return;
+
+    patch_handle_t candidates = read_object(f_candidates, PATCH_NULL);
+    if (!candidates)
+        return;
+    const size_t length = patchlib_array_length(candidates);
+    /* PC 按 BOOL 封送；PE 按实际元素宽度复制。 */
+    for (size_t i = 0; i < tefstd_vector_size(&towns); ++i) {
+        town_entry_t *entry = tefstd_vector_at(&towns, i);
+        int id = entry->npc->runtime_id;
+        if (id < terraria_npc_id_get_count() || id >= candidate_limit || (size_t)id >= length)
+            continue;
+
+        int allowed = 0;
+        if (entry->config.can_move_in) {
+            uint64_t exists = 1;
+            void *any_args[] = {&id};
+            allowed = patchlib_method_invoke_args(m_any_npcs, PATCH_NULL, &exists, any_args) &&
+                      !exists && entry->config.can_move_in(entry->npc);
+        }
+        if (!patchlib_array_set(candidates, (size_t)id, &allowed)) {
+            if (allowed)
+                TEKLOG_WARN("城镇 NPC：无法写入候选 %d", id);
+            continue;
+        }
+        if (!allowed) {
+            entry->reported_priority = -1;
+            continue;
+        }
+        if (read_int(f_prioritized, PATCH_NULL) == 0)
+            patchlib_field_set_value(f_prioritized, PATCH_NULL, &id);
+        const int priority = read_int(f_prioritized, PATCH_NULL);
+        if (priority != entry->reported_priority) {
+            TEKLOG_INFO("城镇 NPC：候选 %d 已登记，原版当前优先候选 %d", id, priority);
+            entry->reported_priority = priority;
+        }
+    }
+    patchlib_free(candidates);
 }
 
-static void arrival_postfix(patch_handle_t world, void **args, void *result,
-                             const patch_method_signature_t *sig) {
+/* 周期验房找到空房后，用原版允许新居民的入口重试。
+ * 优先值可能已被原版的无家居民扫描改写，或因上一次迁入清成 0。 */
+static void candidate_room_scan_postfix(patch_handle_t world, void **args, void *result,
+                                        const patch_method_signature_t *sig) {
     (void)world;
     (void)sig;
-    /* 定期验房允许扩展居民独立入住；其他入口沿用原版的生成许可。 */
-    if (!nearby_scan_depth && (!args || !args[2] || !*(bool *)args[2]))
-        return;
-    if (!arrival_ready || !result || *(int *)result != TOWN_HOUSE_NO_SPAWN ||
-        !tefstd_vector_size(&towns) || read_int(f_net_mode, PATCH_NULL) != 0 ||
-        !read_bool(f_day, PATCH_NULL) || read_bool(f_eclipse, PATCH_NULL))
-        return;
-    uint64_t in_menu = 0;
-#if !defined(__ANDROID__)
-    if (f_game_menu) {
-        in_menu = read_bool(f_game_menu, PATCH_NULL);
-    } else
-#endif
-    if (!patchlib_method_invoke_args(m_game_menu, PATCH_NULL, &in_menu, NULL)) {
-        return;
-    }
-    if (in_menu)
+    if (!candidate_limit || !result || *(int *)result != TOWN_HOUSE_NO_SPAWN ||
+        !args || !args[0] || !args[1] || !args[2] || *(bool *)args[2] ||
+        read_int(f_net_mode, PATCH_NULL) != 0 ||
+        !read_bool(f_day_time, PATCH_NULL) || read_bool(f_eclipse, PATCH_NULL) ||
+        read_int(f_invasion_type, PATCH_NULL) > 0)
         return;
 
-    int score = read_int(f_room_score, PATCH_NULL);
-    int x = read_int(f_best_x, PATCH_NULL), y = read_int(f_best_y, PATCH_NULL);
-    tefstd_vector_t *npcs = terraria_npc_manager_get_npcs();
-    for (size_t i = 0; i < tefstd_vector_size(npcs); ++i) {
-        terraria_npc_handle_t *npc = *(terraria_npc_handle_t **)tefstd_vector_at(npcs, i);
-        town_entry_t *entry = find_town(npc);
-        if (!entry || !entry->config.can_move_in || npc->runtime_id < 0)
+    const int priority = read_int(f_prioritized, PATCH_NULL);
+    patch_handle_t candidates = read_object(f_candidates, PATCH_NULL);
+    if (!candidates)
+        return;
+
+    const size_t length = patchlib_array_length(candidates);
+    town_entry_t *selected = NULL;
+    for (size_t i = 0; i < tefstd_vector_size(&towns); ++i) {
+        town_entry_t *entry = tefstd_vector_at(&towns, i);
+        const int id = entry->npc->runtime_id;
+        if (!entry->config.can_move_in || id < terraria_npc_id_get_count() ||
+            id >= candidate_limit || (size_t)id >= length ||
+            (selected && id != priority))
             continue;
-        int id = npc->runtime_id;
-        uint64_t exists = 1;
-        void *any_args[] = {&id};
-        if (!patchlib_method_invoke_args(m_any_npcs, PATCH_NULL, &exists, any_args) ||
-            exists || !entry->config.can_move_in(npc))
-            continue;
-        if (move_into_room(id)) {
-            *(int *)result = TOWN_SPAWN_SUCCESS;
+        int allowed = 0;
+        if (patchlib_array_at(candidates, (size_t)id, &allowed) && allowed) {
+            selected = entry;
+            if (id == priority)
+                break;
+        }
+    }
+    patchlib_free(candidates);
+    if (!selected)
+        return;
+
+    int id = selected->npc->runtime_id;
+    if (id != priority) {
+        /* 先检查原版能否给这间房选出候选，保留可入住的原版居民优先级。 */
+        int x = read_int(f_best_x, PATCH_NULL);
+        int y = read_int(f_best_y, PATCH_NULL);
+        void *select_args[] = {&x, &y};
+        uint64_t native_id = 0;
+        if (!patchlib_method_invoke_args(m_select_town, PATCH_NULL, &native_id, select_args) ||
+            ((int)native_id > 0 && (int)native_id < terraria_npc_id_get_count()))
+            return;
+
+        patchlib_field_set_value(f_prioritized, PATCH_NULL, &id);
+    }
+
+    bool can_spawn = true;
+    void *spawn_args[] = {args[0], args[1], &can_spawn};
+    uint64_t outcome = TOWN_HOUSE_NO_SPAWN;
+    const bool invoked = patchlib_method_invoke_args(m_spawn_town, PATCH_NULL, &outcome, spawn_args);
+    if ((!invoked || ((int)outcome != TOWN_SPAWN_SUCCESS &&
+                     (int)outcome != TOWN_RELOCATED_HOMELESS)) && id != priority &&
+        read_int(f_prioritized, PATCH_NULL) == id) {
+        int saved_priority = priority;
+        patchlib_field_set_value(f_prioritized, PATCH_NULL, &saved_priority);
+    }
+    if (invoked) {
+        *(int *)result = (int)outcome;
+        if (selected->reported_room_result != (int)outcome || (int)outcome == TOWN_SPAWN_SUCCESS) {
+            TEKLOG_INFO("城镇 NPC：候选 %d 的原版验房重试结果 %d（原优先候选 %d）",
+                        id, (int)outcome, priority);
+            selected->reported_room_result = (int)outcome;
+        }
+    }
+}
+
+static bool array_covers(patch_handle_t field, patch_handle_t instance, int total) {
+    patch_handle_t array = read_object(field, instance);
+    const bool covers = array && patchlib_array_length(array) >= (size_t)total;
+    patchlib_free(array);
+    return covers;
+}
+
+void npc_town_resize_candidates(int vanilla_count, int total) {
+    if (!arrival_ready || total <= vanilla_count)
+        return;
+    bool has_arrivals = false;
+    for (size_t i = 0; i < tefstd_vector_size(&towns); ++i) {
+        const town_entry_t *entry = tefstd_vector_at(&towns, i);
+        if (entry->config.can_move_in) {
+            has_arrivals = true;
             break;
         }
-        patchlib_field_set_value(f_room_score, PATCH_NULL, &score);
-        patchlib_field_set_value(f_best_x, PATCH_NULL, &x);
-        patchlib_field_set_value(f_best_y, PATCH_NULL, &y);
     }
+    if (!has_arrivals)
+        return;
+    patch_handle_t manager = read_object(f_room_manager, PATCH_NULL);
+    const bool tables_ready = manager && array_covers(f_has_room, manager, total) &&
+        array_covers(f_candidates, PATCH_NULL, total) && array_covers(f_is_town_pet, PATCH_NULL, total);
+    patchlib_free(manager);
+    if (!tables_ready) {
+        TEKLOG_WARN("城镇 NPC：原版候选或房屋表尚未扩到 %d", total);
+        candidate_limit = 0;
+        return;
+    }
+
+#if defined(__ANDROID__)
+    if (!terraria_town_pe_patch_candidates(vanilla_count, total)) {
+        candidate_limit = 0;
+        return;
+    }
+#else
+    short count = 0;
+    patchlib_field_get_value(f_npc_count, PATCH_NULL, &count);
+    if (count != total) {
+        TEKLOG_WARN("城镇 NPC：原版候选上限为 %d，预期 %d", count, total);
+        candidate_limit = 0;
+        return;
+    }
+#endif
+    candidate_limit = total;
 }
 
 static patch_handle_t keep(patch_handle_t handle) {
@@ -580,39 +672,38 @@ static void install_town_hooks(void) {
         return;
     chat_ready = hook(method(npc, "GetChat", 0), chat_prefix, NULL);
     f_npcs = field(main, "npc");
-    f_home_x = field(npc, "homeTileX");
-    f_home_y = field(npc, "homeTileY");
-    f_homeless_despawn = field(npc, "homelessDespawn");
-    f_net_update = field(npc, "netUpdate");
     f_net_mode = field(main, "netMode");
-    f_day = field(main, "dayTime");
-    f_eclipse = field(main, "eclipse");
-    m_game_menu = method(main, "get_gameMenu", 0);
-#if !defined(__ANDROID__)
-    if (!m_game_menu)
-        f_game_menu = field(main, "gameMenu");
-#endif
     f_category = field(npc, "housingCategory");
-    f_room_score = field(world, "hiScore");
+    f_spawn_timer = field(main, "checkForSpawns");
+    f_day_time = field(main, "dayTime");
+    f_eclipse = field(main, "eclipse");
+    f_invasion_type = field(main, "invasionType");
+    f_candidates = field(main, "townNPCCanSpawn");
+    f_prioritized = field(world, "prioritizedTownNPCType");
+    f_room_manager = field(world, "TownManager");
+    f_has_room = field(rooms, "_hasRoom");
+    patch_handle_t npc_ids = keep(patchlib_type_get_type("Terraria.ID", "NPCID"));
+    patch_handle_t sets = npc_ids ? keep(patchlib_type_get_inner_type(npc_ids, "Sets")) : PATCH_NULL;
+    f_is_town_pet = field(sets, "IsTownPet");
+    m_any_npcs = method(npc, "AnyNPCs", 1);
+    m_spawn_town = method(world, "SpawnTownNPC", 3);
+    m_select_town = method(world, "IsThereASpawnablePrioritizedTownNPC", 2);
     f_best_x = field(world, "bestX");
     f_best_y = field(world, "bestY");
-    m_score_room = method(world, "ScoreRoom", 3);
-    m_occupied = method(world, "IsRoomConsideredAlreadyOccupied", 3);
-    m_any_npcs = method(npc, "AnyNPCs", 1);
     const char *room_args[] = {"npc1ByType", "npc2"};
     patch_handle_t room_rule = rooms ? keep(patchlib_type_get_method_by_param_names(
         rooms, "CanNPCsLiveWithEachOther", 2, room_args)) : PATCH_NULL;
-#if defined(__ANDROID__)
-    const bool menu_ready = m_game_menu != PATCH_NULL;
-#else
-    const bool menu_ready = m_game_menu || f_game_menu;
+#if !defined(__ANDROID__)
+    f_npc_count = field(npc_ids, "Count");
+    if (!f_npc_count)
+        room_rule = PATCH_NULL;
 #endif
-    arrival_ready = menu_ready && f_npcs && f_home_x && f_home_y && f_homeless_despawn && f_net_update &&
-        f_net_mode && f_day && f_eclipse && f_category && f_room_score && f_best_x && f_best_y &&
-        m_score_room && m_occupied && m_any_npcs &&
+    arrival_ready = f_net_mode && f_category && f_spawn_timer && f_candidates && f_prioritized &&
+        f_room_manager && f_has_room && f_is_town_pet && m_any_npcs &&
+        f_day_time && f_eclipse && f_invasion_type && f_best_x && f_best_y && m_select_town &&
         hook(room_rule, room_compatibility_prefix, NULL) &&
-        hook(method(world, "CheckForHousesNearAPlayer", 0), nearby_scan_prefix, nearby_scan_postfix) &&
-        hook(method(world, "SpawnTownNPC", 3), NULL, arrival_postfix);
+        hook(m_spawn_town, NULL, candidate_room_scan_postfix) &&
+        hook(method(main, "UpdateTime_SpawnTownNPCs", 0), candidate_update_prefix, candidate_update_postfix);
 
     m_local_player = method(main, "get_LocalPlayer", 0);
     f_main_instance = field(main, "instance");
@@ -712,6 +803,7 @@ void npc_town_destroy(void) {
     tefstd_vector_destroy(&handles);
     tefstd_vector_destroy(&towns);
     ready = chat_ready = shop_ready = arrival_ready = false;
+    candidate_limit = 0;
 #if !defined(__ANDROID__)
     desktop_shop_registered = false;
 #endif
@@ -721,6 +813,16 @@ void npc_town_forget(terraria_npc_handle_t *npc) {
     for (size_t i = 0; i < tefstd_vector_size(&towns); ++i) {
         town_entry_t *entry = tefstd_vector_at(&towns, i);
         if (entry->npc == npc) {
+            const int id = npc->runtime_id;
+            if (entry->config.can_move_in && id >= terraria_npc_id_get_count() && id < candidate_limit) {
+                patch_handle_t candidates = read_object(f_candidates, PATCH_NULL);
+                int no_candidate = 0;
+                if (candidates && (size_t)id < patchlib_array_length(candidates))
+                    patchlib_array_set(candidates, (size_t)id, &no_candidate);
+                patchlib_free(candidates);
+                if (read_int(f_prioritized, PATCH_NULL) == id)
+                    patchlib_field_set_value(f_prioritized, PATCH_NULL, &no_candidate);
+            }
             tefstd_vector_erase(&towns, i, NULL);
             return;
         }
@@ -754,7 +856,8 @@ bool terraria_npc_manager_configure_town(terraria_npc_handle_t *npc,
             offer->copper <= 0 || offer->copper > 100000000)
             return false;
     }
-    const town_entry_t entry = {.npc = npc, .config = *config};
+    const town_entry_t entry = {.npc = npc, .config = *config,
+                                .reported_priority = -1, .reported_room_result = -1};
     if (!tefstd_vector_push_back(&towns, &entry))
         return false;
     npc->spawn_weight = 0;

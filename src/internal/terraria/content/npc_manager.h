@@ -20,6 +20,7 @@ bool terraria_npc_manager_assign_ids(int base_id);
 
 /** 扩容 NPCID.Sets / TextureAssets.Npc / Main.npcFrameCount 等（Main.Initialize 之后调用） */
 void terraria_npc_manager_resize(void);
+bool terraria_npc_manager_ensure_town_rooms(int total);
 
 /** 为自定义 NPC 写入纹理 */
 void terraria_npc_manager_init_texture2d(void);

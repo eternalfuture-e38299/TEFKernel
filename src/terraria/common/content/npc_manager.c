@@ -69,7 +69,7 @@ static patch_handle_t npc_id_count = PATCH_NULL;       /* NPCID.Count (short) */
 static patch_handle_t f_texture_npc = PATCH_NULL;      /* TextureAssets.Npc */
 static patch_handle_t f_npc_frame_count = PATCH_NULL;  /* Main.npcFrameCount */
 static patch_hook_id_t h_set_defaults = PATCH_HOOK_INVALID_ID;
-static patch_hook_id_t h_town_room_ctor = PATCH_HOOK_INVALID_ID;
+static patch_hook_id_t h_town_room_reset = PATCH_HOOK_INVALID_ID;
 static patch_hook_id_t h_player_update = PATCH_HOOK_INVALID_ID;
 static patch_handle_t f_player_no_aggro = PATCH_NULL;
 static patch_hook_id_t h_npc_loot = PATCH_HOOK_INVALID_ID;
@@ -690,45 +690,54 @@ static void resize_scene_metrics(const int base, const int new_size) {
     TEKLOG_INFO("npc resize: SceneMetrics.ClosestNPCPosition %d instance(s)", done);
 }
 
-/* TownRoomManager._hasRoom 是实例字段、按 NPC type 索引；
- * 除了 .ctor 钩子覆盖的实例外，WorldGen.TownManager 是静态字段，
- * Mod 加载前就已经 new 好（Terraria/WorldGen.cs:4037），钩子管不到它。
- * WorldGen 里存在 for (j < NPCID.Count) { TownManager.HasRoomQuick(j); }
- * 的循环，桌面端 NPCID.Count 抬高后会直接越界。这里补扩现存实例；
- * 之后 WorldGen.ClearWorld（:6900）重建的实例仍由 .ctor 钩子处理。 */
-static void resize_town_room_instance(const int base, const int new_size) {
-    if (!patchlib_is_valid(f_has_room))
-        return;
-    patch_handle_t wg_cls = patchlib_type_get_type("Terraria", "WorldGen");
-    if (!patchlib_is_valid(wg_cls))
-        return;
-    patch_handle_t f_tm = patchlib_type_get_field(wg_cls, "TownManager");
-    patchlib_free(wg_cls);
-    if (!patchlib_is_valid(f_tm))
-        return;
+/* 住房标记按 NPC type 索引。扩容时保留已有住房分配。 */
+static bool resize_town_room_array(patch_handle_t manager, int total) {
+    if (!patchlib_is_valid(manager) || !patchlib_is_valid(f_has_room))
+        return false;
 
-    patch_handle_t tm = PATCH_NULL;
-    patchlib_field_get_value(f_tm, NULL, &tm);
-    patchlib_free(f_tm);
-    if (!patchlib_is_valid(tm))
-        return;
-
-    patch_handle_t arr = PATCH_NULL;
-    patchlib_field_get_value(f_has_room, tm, &arr);
-    if (patchlib_is_valid(arr) && patchlib_array_length(arr) == (size_t) base) {
-        patch_handle_t bigger =
-                patchlib_array_resize(arr, (size_t) new_size, NULL);
-        if (patchlib_is_valid(bigger)) {
-            patchlib_field_set_value(f_has_room, tm, &bigger);
-            patchlib_free(bigger);
-            TEKLOG_INFO("npc resize: WorldGen.TownManager._hasRoom -> %d",
-                        new_size);
-        } else {
-            TEKLOG_ERROR("npc resize: WorldGen.TownManager._hasRoom failed");
-        }
+    patch_handle_t array = PATCH_NULL;
+    patchlib_field_get_value(f_has_room, manager, &array);
+    if (!patchlib_is_valid(array))
+        return false;
+    const size_t length = patchlib_array_length(array);
+    if (length >= (size_t)total) {
+        patchlib_free(array);
+        return true;
     }
-    if (patchlib_is_valid(arr)) patchlib_free(arr);
-    patchlib_free(tm);
+
+    patch_handle_t bigger = patchlib_array_resize(array, (size_t)total, NULL);
+    patchlib_free(array);
+    if (!patchlib_is_valid(bigger)) {
+        TEKLOG_ERROR("npc resize: TownRoomManager._hasRoom %zu -> %d failed", length, total);
+        return false;
+    }
+
+    patchlib_field_set_value(f_has_room, manager, &bigger);
+    patchlib_free(bigger);
+    patch_handle_t current = PATCH_NULL;
+    patchlib_field_get_value(f_has_room, manager, &current);
+    const bool resized = patchlib_is_valid(current) && patchlib_array_length(current) >= (size_t)total;
+    patchlib_free(current);
+    if (resized)
+        TEKLOG_INFO("npc resize: TownRoomManager._hasRoom %zu -> %d", length, total);
+    else
+        TEKLOG_ERROR("npc resize: TownRoomManager._hasRoom writeback failed");
+    return resized;
+}
+
+bool terraria_npc_manager_ensure_town_rooms(int total) {
+    patch_handle_t world = patchlib_type_get_type("Terraria", "WorldGen");
+    if (!patchlib_is_valid(world))
+        return false;
+    patch_handle_t field = patchlib_type_get_field(world, "TownManager");
+    patch_handle_t manager = PATCH_NULL;
+    if (patchlib_is_valid(field))
+        patchlib_field_get_value(field, PATCH_NULL, &manager);
+    const bool ok = resize_town_room_array(manager, total);
+    patchlib_free(manager);
+    patchlib_free(field);
+    patchlib_free(world);
+    return ok;
 }
 
 /* NPCID.Sets.Factory._size 是 SetFactory 创建新集合时使用的长度。
@@ -822,7 +831,7 @@ void terraria_npc_manager_resize(void) {
     resize_scene_metrics(base, new_size);
 
     /* 8) WorldGen.TownManager._hasRoom（.ctor 钩子覆盖不到的既有实例） */
-    resize_town_room_instance(base, new_size);
+    terraria_npc_manager_ensure_town_rooms(new_size);
 
     /* 9) NPCID.Sets.Factory._size（Mod 后续自建按 type 索引的集合用） */
     resize_npc_set_factory(new_size);
@@ -838,6 +847,7 @@ void terraria_npc_manager_resize(void) {
         TEKLOG_ERROR("npc resize: NPCID.Count expected=%d actual=%d", new_size,
                      (int) actual);
 #endif
+    npc_town_resize_candidates(base, new_size);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1080,28 +1090,22 @@ static void set_defaults_postfix(patch_handle_t this, void **args, void *result,
     }
 }
 
-/* TownRoomManager..ctor 后置：世界加载时会 new TownRoomManager()，
- * 这里补扩 _hasRoom（按 NPC type 索引的 bool[]）。 */
-static void town_room_ctor_postfix(patch_handle_t this, void **args, void *result,
-                                   const patch_method_signature_t *sig_info) {
-    (void) args;
-    (void) result;
-    (void) sig_info;
-    if (!this || !patchlib_is_valid(f_has_room)) return;
-    patch_handle_t arr = PATCH_NULL;
-    patchlib_field_get_value(f_has_room, this, &arr);
-    if (!patchlib_is_valid(arr)) return;
-    const int base = g_npc_base;
-    const int new_size = base + (int) tefstd_vector_size(&g_terraria_npc_registry);
-    if (patchlib_array_length(arr) == (size_t) base && new_size > base) {
-        patch_handle_t bigger = patchlib_array_resize(arr, (size_t) new_size, NULL);
-        if (patchlib_is_valid(bigger)) {
-            patchlib_field_set_value(f_has_room, this, &bigger);
-            patchlib_free(bigger);
-            TEKLOG_INFO("npc resize: TownRoomManager._hasRoom -> %d", new_size);
-        }
-    }
-    patchlib_free(arr);
+/* PC 的构造函数回调不会运行，因此在 clearWorld 重建住房管理器后补扩。 */
+static void town_room_reset_postfix(patch_handle_t instance, void **args, void *result,
+                                    const patch_method_signature_t *sig_info) {
+    (void)args;
+    (void)result;
+    (void)sig_info;
+    const size_t count = tefstd_vector_size(&g_terraria_npc_registry);
+    if (!count)
+        return;
+    const int total = g_npc_base + (int)count;
+#if defined(__ANDROID__)
+    resize_town_room_array(instance, total);
+#else
+    (void)instance;
+    terraria_npc_manager_ensure_town_rooms(total);
+#endif
 }
 
 #if defined(__ANDROID__)
@@ -1947,11 +1951,18 @@ void terraria_npc_manager_init(void) {
                                                     "TownRoomManager");
     if (patchlib_is_valid(trm_cls)) {
         f_has_room = patchlib_type_get_field(trm_cls, "_hasRoom");
-        patch_handle_t ctor = patchlib_type_get_method_by_param_count(
-                trm_cls, ".ctor", 0);
-        if (patchlib_is_valid(ctor))
-            h_town_room_ctor = patchlib_install_prepost_hook(
-                    ctor, NULL, town_room_ctor_postfix);
+#if defined(__ANDROID__)
+        patch_handle_t reset = patchlib_type_get_method_by_param_count(trm_cls, ".ctor", 0);
+#else
+        patch_handle_t world = patchlib_type_get_type("Terraria", "WorldGen");
+        patch_handle_t reset = patchlib_is_valid(world)
+                ? patchlib_type_get_method_by_param_count(world, "clearWorld", 0) : PATCH_NULL;
+        patchlib_free(world);
+#endif
+        if (patchlib_is_valid(reset)) {
+            h_town_room_reset = patchlib_install_prepost_hook(reset, NULL, town_room_reset_postfix);
+            patchlib_free(reset);
+        }
         patchlib_free(trm_cls);
     }
 
@@ -2026,9 +2037,9 @@ void terraria_npc_manager_destroy(void) {
         patchlib_uninstall_hook(h_npc_loot);
         h_npc_loot = PATCH_HOOK_INVALID_ID;
     }
-    if (h_town_room_ctor != PATCH_HOOK_INVALID_ID) {
-        patchlib_uninstall_hook(h_town_room_ctor);
-        h_town_room_ctor = PATCH_HOOK_INVALID_ID;
+    if (h_town_room_reset != PATCH_HOOK_INVALID_ID) {
+        patchlib_uninstall_hook(h_town_room_reset);
+        h_town_room_reset = PATCH_HOOK_INVALID_ID;
     }
     if (h_player_update != PATCH_HOOK_INVALID_ID) {
         patchlib_uninstall_hook(h_player_update);
