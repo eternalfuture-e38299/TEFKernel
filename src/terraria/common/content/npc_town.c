@@ -14,6 +14,8 @@
 
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum {
@@ -140,6 +142,36 @@ void npc_town_apply_defaults(terraria_npc_handle_t *npc, patch_handle_t instance
     patchlib_field_set_value(f_friendly, instance, &yes);
     patchlib_field_set_value(f_homeless, instance, &yes);
 }
+
+#if !defined(__ANDROID__)
+/* Player.SetTalkNPC 会先登记图鉴聊天记录，再显示台词。自定义 ID 不在原版图鉴表中。 */
+static bool town_bestiary_credit_prefix(patch_handle_t instance, void **args,
+                                        const patch_method_signature_t *sig, void *result) {
+    (void)args;
+    (void)sig;
+    const town_entry_t *entry = town_by_instance(instance);
+    if (!entry || !result)
+        return false;
+
+    const terraria_npc_handle_t *npc = entry->npc;
+    const char *format = "TEF.NPC/%s/%s/%s";
+    const int length = snprintf(NULL, 0, format, npc->parent_modloader_id,
+                                npc->parent_id, npc->internal_name);
+    if (length < 0)
+        return false;
+    char *key = malloc((size_t)length + 1);
+    if (!key)
+        return false;
+    snprintf(key, (size_t)length + 1, format, npc->parent_modloader_id,
+             npc->parent_id, npc->internal_name);
+    patch_handle_t text = patchlib_string_create(key);
+    free(key);
+    if (!text)
+        return false;
+    *(patch_handle_t *)result = text;
+    return true;
+}
+#endif
 
 static bool chat_prefix(patch_handle_t npc, void **args,
                         const patch_method_signature_t *sig, void *result) {
@@ -671,6 +703,10 @@ static void install_town_hooks(void) {
     if (!f_type || !f_active || !f_town || !f_friendly || !f_homeless)
         return;
     chat_ready = hook(method(npc, "GetChat", 0), chat_prefix, NULL);
+#if !defined(__ANDROID__)
+    chat_ready = chat_ready &&
+        hook(method(npc, "GetBestiaryCreditId", 0), town_bestiary_credit_prefix, NULL);
+#endif
     f_npcs = field(main, "npc");
     f_net_mode = field(main, "netMode");
     f_category = field(npc, "housingCategory");

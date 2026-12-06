@@ -47,6 +47,11 @@ void terraria_tile_manager_resize_to(int capacity);
  * @param out_frame_y   帧 Y（可为 NULL）
  * @return 坐标有效时返回 true
  */
+bool terraria_tile_manager_read_cell_state(int x, int y, unsigned short *out_type,
+                                           bool *out_active, short *out_frame_x,
+                                           short *out_frame_y, unsigned short *out_header);
+bool terraria_tile_manager_restore_cell(int x, int y, unsigned short type,
+                                        short frame_x, short frame_y, unsigned short header);
 bool terraria_tile_manager_read_cell(int x, int y, unsigned short *out_type,
                                      bool *out_active, short *out_frame_x,
                                      short *out_frame_y);

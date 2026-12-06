@@ -199,6 +199,7 @@ static const uint8_t *const *g_pe_bheader_slot = NULL;
 static const uint8_t *const *g_pe_bheader2_slot = NULL;
 static const uint8_t *const *g_pe_bheader3_slot = NULL;
 static const int *g_pe_total_tile_count_slot = NULL;
+static uint32_t *g_pe_owned_lists = NULL;
 static size_t g_pe_lists_capacity = 0;
 static int g_pe_lists_wanted = 0;
 static bool g_pe_lists_hook_installed = false;
@@ -267,21 +268,18 @@ static int pe_definition_bucket(int def, const uint16_t *types,
         const int v18 = v17 >= 0 ? v17 : v17 + 15;
         return ((type << 12) | (16 * b2[def])) + v17 - (v18 & ~15);
     }
-    return b0[def] | (b2[def] << 8) | ((b3[def] & 0xF) << 16);
+    return b2[def] | (b0[def] << 8) | ((b3[def] & 0xF) << 16);
 }
 
 static void pe_lists_resize(int total) {
     if (total > g_pe_lists_wanted)
         g_pe_lists_wanted = total;
-    if (total <= 0)
-        total = g_pe_lists_wanted;
+    total = g_pe_lists_wanted;
     if (total <= 0)
         return;
 
     /* 桶下标最大约为 (total-1) << 12 + 255，多留一整页做余量。 */
     const size_t needed = ((size_t)total + 1u) * 4096u;
-    if (needed <= g_pe_lists_capacity)
-        return;
     if (!pe_lists_resolve())
         return;
 
@@ -289,10 +287,18 @@ static void pe_lists_resize(int total) {
     if (!old_lists)
         return; /* TileData.Allocate 还没跑，等它的 postfix 再扩 */
 
-    uint32_t *lists = malloc(needed * sizeof(uint32_t));
-    if (!lists) {
-        TEKLOG_ERROR("tile PE: TileLists realloc (%zu entries) failed", needed);
+    /* 每次 Allocate 都会把 TileLists 指回原版内存，即使世界大小不变。
+     * 只有当前指针仍指向扩容表时，才能按缓存容量提前返回。 */
+    if (old_lists == g_pe_owned_lists && needed <= g_pe_lists_capacity)
         return;
+
+    uint32_t *lists = g_pe_owned_lists;
+    if (needed > g_pe_lists_capacity) {
+        lists = malloc(needed * sizeof(uint32_t));
+        if (!lists) {
+            TEKLOG_ERROR("tile PE: TileLists realloc (%zu entries) failed", needed);
+            return;
+        }
     }
     memset(lists, 0xff, needed * sizeof(uint32_t));
 
@@ -332,7 +338,11 @@ static void pe_lists_resize(int total) {
     }
 
     *g_pe_lists_slot = lists;
-    g_pe_lists_capacity = needed;
+    if (lists != g_pe_owned_lists) {
+        free(g_pe_owned_lists);
+        g_pe_owned_lists = lists;
+        g_pe_lists_capacity = needed;
+    }
     TEKLOG_INFO("tile PE: TileLists %zu -> %zu entries (rehashed %d defs)",
                 (size_t)3088384, needed, rehashed);
 }
@@ -3380,9 +3390,9 @@ void terraria_tile_manager_post_setup_content(void) {
  * 坐标读取 / 多格结构校验
  * ========================================================================== */
 
-static bool read_tile_at(int x, int y, unsigned short *out_type,
+bool terraria_tile_manager_read_cell_state(int x, int y, unsigned short *out_type,
                          bool *out_active, short *out_frame_x,
-                         short *out_frame_y) {
+                         short *out_frame_y, unsigned short *out_header) {
     ensure_tile_access_initialized();
 #if defined(__ANDROID__)
     const int max_x = g_pe_max_tiles_x_slot ? *g_pe_max_tiles_x_slot : 0;
@@ -3399,7 +3409,10 @@ static bool read_tile_at(int x, int y, unsigned short *out_type,
     if (def >= 200000u)
         return false;
     if (out_type) *out_type = types[def];
-    if (out_active) *out_active = types[def] != 0;
+    const uint16_t header = g_pe_tile_sheader_slot && *g_pe_tile_sheader_slot
+            ? (uint16_t)(*g_pe_tile_sheader_slot)[def] : 0;
+    if (out_header) *out_header = header;
+    if (out_active) *out_active = (header & 0x20u) != 0 && types[def] != 0;
     if (out_frame_x && g_pe_tile_framex_slot && *g_pe_tile_framex_slot)
         *out_frame_x = (*g_pe_tile_framex_slot)[def];
     if (out_frame_y && g_pe_tile_framey_slot && *g_pe_tile_framey_slot)
@@ -3453,6 +3466,7 @@ static bool read_tile_at(int x, int y, unsigned short *out_type,
         patchlib_field_get_value(f_pc_tile_framey, tile, &fy);
     patchlib_free(tile);
 
+    if (out_header) *out_header = header;
     if (out_type) *out_type = type;
     /* 1.4.6: Tile.active() == (sTileHeader & 0x20) != 0 */
     if (out_active) *out_active = (header & 0x20) != 0 && type != 0;
@@ -3462,14 +3476,20 @@ static bool read_tile_at(int x, int y, unsigned short *out_type,
 #endif
 }
 
+static bool read_tile_at(int x, int y, unsigned short *out_type,
+                         bool *out_active, short *out_frame_x, short *out_frame_y) {
+    return terraria_tile_manager_read_cell_state(
+            x, y, out_type, out_active, out_frame_x, out_frame_y, NULL);
+}
+
 bool terraria_tile_manager_read_cell(int x, int y, unsigned short *out_type,
                                      bool *out_active, short *out_frame_x,
                                      short *out_frame_y) {
     return read_tile_at(x, y, out_type, out_active, out_frame_x, out_frame_y);
 }
 
-bool terraria_tile_manager_write_cell(int x, int y, unsigned short type,
-                                      short frame_x, short frame_y) {
+static bool write_cell_state(int x, int y, unsigned short type,
+                                      short frame_x, short frame_y, const unsigned short *saved_header) {
     ensure_tile_access_initialized();
 #if defined(__ANDROID__)
     const int max_x = g_pe_max_tiles_x_slot ? *g_pe_max_tiles_x_slot : 0;
@@ -3512,19 +3532,18 @@ bool terraria_tile_manager_write_cell(int x, int y, unsigned short type,
         if (lookup && headers) {
             const uint32_t def = lookup[index];
             if (def < 200000u) {
-                short header = headers[def];
+                short header = saved_header ? (short)*saved_header : headers[def];
                 header = (short)(type == 0 ? (header & ~0x20)
                                            : (header | 0x20));
                 void *header_args[2] = {&index, &header};
-                patchlib_method_invoke_args(m_set_header, PATCH_NULL, NULL,
-                                            header_args);
+                if (!patchlib_method_invoke_args(m_set_header, PATCH_NULL, NULL, header_args))
+                    return false;
             }
         }
     }
 
     void *frame_args[3] = {&index, &fx, &fy};
-    patchlib_method_invoke_args(m_set_frame, PATCH_NULL, NULL, frame_args);
-    return true;
+    return patchlib_method_invoke_args(m_set_frame, PATCH_NULL, NULL, frame_args);
 #else
     static patch_handle_t m_get_tile = PATCH_NULL;
     if (!patchlib_is_valid(m_get_tile)) {
@@ -3548,6 +3567,7 @@ bool terraria_tile_manager_write_cell(int x, int y, unsigned short type,
     unsigned short header = 0;
     if (patchlib_is_valid(f_pc_tile_sheader))
         patchlib_field_get_value(f_pc_tile_sheader, tile, &header);
+    if (saved_header) header = *saved_header;
     if (type == 0)
         header = (unsigned short)(header & ~0x20u);
     else
@@ -3563,6 +3583,16 @@ bool terraria_tile_manager_write_cell(int x, int y, unsigned short type,
     patchlib_free(tile);
     return true;
 #endif
+}
+
+bool terraria_tile_manager_write_cell(int x, int y, unsigned short type,
+                                      short frame_x, short frame_y) {
+    return write_cell_state(x, y, type, frame_x, frame_y, NULL);
+}
+
+bool terraria_tile_manager_restore_cell(int x, int y, unsigned short type,
+                                        short frame_x, short frame_y, unsigned short header) {
+    return write_cell_state(x, y, type, frame_x, frame_y, &header);
 }
 
 void terraria_tile_manager_get_size(const terraria_tile_handle_t *tile,
