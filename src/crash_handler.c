@@ -176,6 +176,99 @@ static _Unwind_Reason_Code android_unwind_callback(struct _Unwind_Context *conte
 }
 #endif
 
+#if defined(PLATFORM_LINUX)
+typedef char *(*method_name_fn)(void *, int);
+typedef void (*mono_free_fn)(void *);
+/* Mono JIT 帧不属于 ELF 模块，backtrace_symbols 只能显示裸地址。
+ * 通过游戏导出的 Mono JIT 表把地址还原成 C# 方法全名。此路径只在已经
+ * 发生致命信号时执行，不参与正常运行，也不需要外部调试器。 */
+static bool print_mono_jit_symbol(void *address) {
+    typedef void *(*mono_domain_get_fn)(void);
+    typedef void *(*jit_find_fn)(void *, char *);
+    typedef void *(*jit_method_fn)(void *);
+    static int resolved = 0;
+    static mono_domain_get_fn domain_get;
+    static jit_find_fn jit_find;
+    static jit_method_fn jit_method;
+    static method_name_fn method_name;
+    static mono_free_fn mono_free;
+    if (!resolved) {
+        resolved = 1;
+        domain_get = (mono_domain_get_fn)dlsym(RTLD_DEFAULT, "mono_domain_get");
+        jit_find = (jit_find_fn)dlsym(RTLD_DEFAULT, "mono_jit_info_table_find");
+        jit_method = (jit_method_fn)dlsym(RTLD_DEFAULT, "mono_jit_info_get_method");
+        method_name = (method_name_fn)dlsym(RTLD_DEFAULT, "mono_method_full_name");
+        mono_free = (mono_free_fn)dlsym(RTLD_DEFAULT, "mono_free");
+    }
+    if (!domain_get || !jit_find || !jit_method || !method_name || !mono_free)
+        return false;
+    void *domain = domain_get();
+    if (!domain) return false;
+    void *jit = jit_find(domain, (char *)address);
+    if (!jit) return false;
+    void *method = jit_method(jit);
+    if (!method) return false;
+    char *name = method_name(method, 1);
+    if (!name) return false;
+    CRASH_LOG("       managed: %p %s", address, name);
+    mono_free(name);
+    return true;
+}
+/* backtrace() 无法穿过 managed-to-native wrapper。Mono 的专用 walker
+ * 可直接从信号上下文继续展开托管调用者。回调首个参数就是 MonoMethod*。 */
+typedef int (*mono_stack_walk_cb)(void *method, void *domain, void *jit,
+                                  void *frame, void *context, void *user_data);
+typedef int (*mono_stack_walk_async_safe_fn)(mono_stack_walk_cb callback,
+                                             void *initial_sigctx,
+                                             void *user_data);
+static method_name_fn g_mono_method_name;
+static mono_free_fn g_mono_method_name_free;
+static int g_managed_frame_count;
+static int mono_managed_frame(void *method, void *domain, void *jit,
+                              void *frame, void *context, void *user_data) {
+    (void)domain; (void)jit; (void)frame; (void)context; (void)user_data;
+    if (!method || !g_mono_method_name) return 1;
+    char *name = g_mono_method_name(method, 1);
+    if (name) {
+        CRASH_LOG("  M#%02d: %s", g_managed_frame_count++, name);
+        if (g_mono_method_name_free) g_mono_method_name_free(name);
+    }
+    return 1; /* 继续遍历 */
+}
+
+static void scan_mono_jit_stack(const ucontext_t *uc) {
+#if defined(__x86_64__)
+    if (!uc) return;
+    const uintptr_t sp = (uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
+    CRASH_LOG("Managed return-address scan:");
+    int found = 0;
+    /* x86_64 的 JIT 返回地址仍保存在原生栈中，即使 Mono walker 尚未
+     * 建立 LMF 也能识别。限制在崩溃栈顶以上 32 KiB，避免越界扫描。 */
+    for (uintptr_t p = sp; p < sp + 32768 && found < 32; p += sizeof(uintptr_t)) {
+        const uintptr_t address = *(const uintptr_t *)p;
+        if (address < 0x10000) continue;
+        if (print_mono_jit_symbol((void *)address)) found++;
+    }
+#else
+    (void)uc;
+#endif
+}
+
+static void print_mono_managed_stack(void *signal_context) {
+    if (!signal_context) return;
+    mono_stack_walk_async_safe_fn walk = (mono_stack_walk_async_safe_fn)
+            dlsym(RTLD_DEFAULT, "mono_stack_walk_async_safe");
+    if (!g_mono_method_name)
+        g_mono_method_name = (method_name_fn)dlsym(RTLD_DEFAULT, "mono_method_full_name");
+    if (!g_mono_method_name_free)
+        g_mono_method_name_free = (mono_free_fn)dlsym(RTLD_DEFAULT, "mono_free");
+    if (!walk || !g_mono_method_name) return;
+    g_managed_frame_count = 0;
+    CRASH_LOG("Managed call stack:");
+    (void)walk(mono_managed_frame, signal_context, NULL);
+}
+#endif
+
 // 获取调用栈
 static void print_backtrace(void) {
     CRASH_LOG("Call stack:");
@@ -238,6 +331,9 @@ static void print_backtrace(void) {
         if (symbols != NULL) {
             for (int i = 0; i < frames; i++) {
                 CRASH_LOG("  #%02d: %s", i, symbols[i]);
+#if defined(PLATFORM_LINUX)
+                print_mono_jit_symbol(buffer[i]);
+#endif
             }
             free(symbols);
         }
@@ -469,6 +565,10 @@ static void posix_signal_handler(int signal_code, siginfo_t *info, void *context
 #endif
 
     dump_crumbs();
+#if defined(PLATFORM_LINUX)
+    print_mono_managed_stack(context);
+    scan_mono_jit_stack((const ucontext_t *)context);
+#endif
     print_backtrace();
     CRASH_LOG("========================================");
 

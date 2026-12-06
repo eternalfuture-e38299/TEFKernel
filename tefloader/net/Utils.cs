@@ -253,6 +253,15 @@ public static class Utils
 
         try
         {
+            /* MethodInfo.Invoke 的 ref/out 参数类型是 T&，但原生调用约定中
+             * source 已直接指向 T 的存储区，并不存在额外的 GCHandle 间接层。
+             * 必须按元素类型读取，否则 Int32& 会落入引用分支，把原生地址当
+             * GCHandle，在 mono_gchandle_is_in_domain 中直接崩溃。 */
+            if (targetType.IsByRef)
+                targetType = targetType.GetElementType();
+            if (targetType == null)
+                return null;
+
             // 处理枚举类型
             if (targetType.IsEnum)
             {

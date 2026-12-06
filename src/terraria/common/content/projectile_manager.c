@@ -23,6 +23,7 @@
 #include "patchlib/field.h"
 #include "patchlib/method.h"
 #include "patchlib/struct/array.h"
+#include "patchlib/struct/dictionary.h"
 #include "patchlib/type.h"
 #include "patchlib/il2cpp_api.h"
 #include "terraria/asset.h"
@@ -103,6 +104,10 @@ static float g_move_vy = 0.0f;
 static patch_handle_t f_main_players = PATCH_NULL;  // Main.player (Player[])
 static patch_handle_t f_owned_counts = PATCH_NULL;  // Player.ownedProjectileCounts (int[])
 static patch_handle_t f_proj_frames = PATCH_NULL;   // Main.projFrames (int[])
+static patch_handle_t f_proj_hook = PATCH_NULL;     // Main.projHook (bool[])
+static patch_handle_t f_proj_hostile = PATCH_NULL;  // Main.projHostile (bool[])
+static patch_handle_t f_ai_style = PATCH_NULL;      // Projectile.aiStyle (int)
+static patch_handle_t f_hostile = PATCH_NULL;       // Projectile.hostile (bool)
 
 /* Projectile.perIDStaticNPCImmunity 是按 type 索引的二维表，见
  * clamp_static_immunity_identity()。 */
@@ -183,14 +188,10 @@ bool terraria_projectile_manager_register_projectile(
             strcmp((*existing)->parent_id, projectile_handle->parent_id) == 0 &&
             strcmp((*existing)->internal_name,
                    projectile_handle->internal_name) == 0) {
-            /* 热重载：替换句柄，保留 runtime_id */
-            projectile_handle->runtime_id = (*existing)->runtime_id;
-            *existing = projectile_handle;
-            TEKLOG_INFO("projectile re-registered (hot reload): %s.%s id=%d",
-                        projectile_handle->parent_id,
-                        projectile_handle->internal_name,
-                        projectile_handle->runtime_id);
-            return true;
+            TEKLOG_ERROR("duplicate projectile registration rejected: %s.%s",
+                         projectile_handle->parent_id,
+                         projectile_handle->internal_name);
+            return false;
         }
     }
 
@@ -554,13 +555,19 @@ void terraria_projectile_manager_resize() {
             continue;
         if (i == 0 && !patchlib_is_valid(f_proj_frames))
             f_proj_frames = field;   /* 保留句柄给帧图写入用 */
+        else if (i == 2 && !patchlib_is_valid(f_proj_hook))
+            f_proj_hook = field;
+        else if (i == 3 && !patchlib_is_valid(f_proj_hostile))
+            f_proj_hostile = field;
         if (i == 0)
             resize_static_array(field, main_fields[i], base, new_size, false, 1,
                                 true);
         else
             resize_static_array(field, main_fields[i], base, new_size, true, 0,
                                 false);
-        if (!(i == 0 && patchlib_is_valid(f_proj_frames) && f_proj_frames == field))
+        if (!((i == 0 && f_proj_frames == field) ||
+              (i == 2 && f_proj_hook == field) ||
+              (i == 3 && f_proj_hostile == field)))
             patchlib_free(field);
     }
 
@@ -940,6 +947,37 @@ static void set_defaults_postfix(patch_handle_t this, void **args, void *result,
     if (pp && *pp && (*pp)->projectile_ops.set_defaults)
         (*pp)->projectile_ops.set_defaults(*pp, this);
 
+    /* Main.Initialize 只遍历原版 ProjectileID.Count。按自定义默认值补上
+     * 同等的静态分类，供钩爪识别与联机敌对弹幕校验使用。 */
+    int ai_style = 0;
+    bool hostile = false;
+    if (patchlib_is_valid(f_ai_style))
+        patchlib_field_get_value(f_ai_style, this, &ai_style);
+    if (patchlib_is_valid(f_hostile))
+        patchlib_field_get_value(f_hostile, this, &hostile);
+    patch_handle_t classification = PATCH_NULL;
+    if (ai_style == 7 && patchlib_is_valid(f_proj_hook)) {
+        patchlib_field_get_value(f_proj_hook, PATCH_NULL, &classification);
+        if (patchlib_is_valid(classification) &&
+            (size_t) type < patchlib_array_length(classification)) {
+            const bool value = true;
+            patchlib_array_set(classification, (size_t) type, (void *) &value);
+        }
+        if (patchlib_is_valid(classification))
+            patchlib_free(classification);
+    }
+    classification = PATCH_NULL;
+    if (hostile && patchlib_is_valid(f_proj_hostile)) {
+        patchlib_field_get_value(f_proj_hostile, PATCH_NULL, &classification);
+        if (patchlib_is_valid(classification) &&
+            (size_t) type < patchlib_array_length(classification)) {
+            const bool value = true;
+            patchlib_array_set(classification, (size_t) type, (void *) &value);
+        }
+        if (patchlib_is_valid(classification))
+            patchlib_free(classification);
+    }
+
     /* 扩展可能在 set_defaults 里打开 usesIDStaticNPCImmunity / 改写
      * immunityIdentity，这里（回调之后）再兜一次（见函数注释）。 */
     clamp_static_immunity_identity(this);
@@ -1209,6 +1247,61 @@ static void ai_postfix(patch_handle_t this, void **args, void *result,
     h->projectile_ops.ai(h, this);
 }
 
+/* ContentSamples.Initialize 会先 Clear 再只枚举原版 id。 */
+static void content_samples_initialize_postfix(
+        patch_handle_t this, void **args, void *result,
+        const patch_method_signature_t *sig_info) {
+    (void)this; (void)args; (void)result; (void)sig_info;
+    patch_handle_t cs = patchlib_type_get_type("Terraria.ID", "ContentSamples");
+    patch_handle_t field = patchlib_is_valid(cs)
+            ? patchlib_type_get_field(cs, "ProjectilesByType") : PATCH_NULL;
+    patch_handle_t dict = PATCH_NULL;
+    if (patchlib_is_valid(field))
+        patchlib_field_get_value(field, PATCH_NULL, &dict);
+    patch_handle_t dict_type = patchlib_is_valid(field)
+            ? patchlib_field_get_type_handle(field) : PATCH_NULL;
+    patch_handle_t ctor = patchlib_type_get_method_by_param_count(
+            projectile_class, ".ctor", 0);
+    int added = 0;
+    if (patchlib_is_valid(dict) && patchlib_is_valid(dict_type) &&
+        patchlib_is_valid(ctor)) {
+        const size_t count = tefstd_vector_size(&g_terraria_projectile_registry);
+        for (size_t i = 0; i < count; ++i) {
+            terraria_projectile_handle_t **pp =
+                    tefstd_vector_at(&g_terraria_projectile_registry, i);
+            if (!pp || !*pp || (*pp)->runtime_id < 0) continue;
+            int id = (*pp)->runtime_id;
+            patch_handle_t projectile = PATCH_NULL;
+            patch_handle_t set_defaults = patchlib_type_get_method_by_param_count(
+                    projectile_class, "SetDefaults", 1);
+            if (patchlib_constructor_invoke(ctor, &projectile, NULL) &&
+                patchlib_is_valid(projectile)) {
+                void *set_args[1] = { &id };
+                patchlib_method_invoke_args(set_defaults, projectile, PATCH_NULL, set_args);
+                if (patchlib_dictionary_set_value_typed(dict, dict_type, &id, &projectile))
+                    added++;
+            }
+            patchlib_free(set_defaults);
+            patchlib_free(projectile);
+        }
+    }
+    patchlib_free(ctor);
+    patchlib_free(dict);
+    patchlib_free(dict_type);
+    patchlib_free(field);
+    patchlib_free(cs);
+    TEKLOG_INFO("registered %d custom projectiles into ContentSamples", added);
+}
+
+#if !__ANDROID__
+/* AssetInitializer.LoadTextures 会重建整个 Projectile 数组。 */
+static void load_textures_postfix(patch_handle_t this, void **args, void *result,
+                                  const patch_method_signature_t *sig_info) {
+    (void)this; (void)args; (void)result; (void)sig_info;
+    terraria_projectile_manager_init_texture2d();
+}
+#endif
+
 /* ------------------------------------------------------------------ */
 /* 生命周期                                                            */
 /* ------------------------------------------------------------------ */
@@ -1231,6 +1324,8 @@ void terraria_projectile_manager_init() {
     }
 #endif
     f_active = patchlib_type_get_field(projectile_class, "active");
+    f_ai_style = patchlib_type_get_field(projectile_class, "aiStyle");
+    f_hostile = patchlib_type_get_field(projectile_class, "hostile");
 
     /* perIDStaticNPCImmunity 的兜底（二维表无法扩容，见
      * clamp_static_immunity_identity） */
@@ -1355,6 +1450,29 @@ void terraria_projectile_manager_init() {
         f_proj_name_cache = patchlib_type_get_field(lang_cls, "_projectileNameCache");
         patchlib_free(lang_cls);
     }
+
+    patch_handle_t cs = patchlib_type_get_type("Terraria.ID", "ContentSamples");
+    if (patchlib_is_valid(cs)) {
+        patch_handle_t initialize = patchlib_type_get_method_by_param_count(
+                cs, "Initialize", 0);
+        if (patchlib_is_valid(initialize))
+            patchlib_install_prepost_hook(initialize, NULL,
+                                          content_samples_initialize_postfix);
+        patchlib_free(initialize);
+        patchlib_free(cs);
+    }
+#if !__ANDROID__
+    patch_handle_t asset_initializer = patchlib_type_get_type(
+            "Terraria.Initializers", "AssetInitializer");
+    if (patchlib_is_valid(asset_initializer)) {
+        patch_handle_t load_textures = patchlib_type_get_method_by_param_count(
+                asset_initializer, "LoadTextures", 1);
+        if (patchlib_is_valid(load_textures))
+            patchlib_install_prepost_hook(load_textures, NULL, load_textures_postfix);
+        patchlib_free(load_textures);
+        patchlib_free(asset_initializer);
+    }
+#endif
 
     TEKLOG_INFO("projectile: init done (base=%d, custom=%zu)",
                 terraria_projectile_id_get_count(),

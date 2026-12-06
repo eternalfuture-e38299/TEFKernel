@@ -111,13 +111,9 @@ bool terraria_buff_manager_register_buff(terraria_buff_handle_t *buff_handle) {
             strcmp((*existing)->parent_id, buff_handle->parent_id) == 0 &&
             strcmp((*existing)->internal_name,
                    buff_handle->internal_name) == 0) {
-            buff_handle->runtime_id = (*existing)->runtime_id;
-            buff_handle->texture = (*existing)->texture;
-            *existing = buff_handle;
-            TEKLOG_INFO("buff re-registered (hot reload): %s.%s id=%d",
-                        buff_handle->parent_id, buff_handle->internal_name,
-                        buff_handle->runtime_id);
-            return true;
+            TEKLOG_ERROR("duplicate buff registration rejected: %s.%s",
+                         buff_handle->parent_id, buff_handle->internal_name);
+            return false;
         }
     }
 

@@ -1,4 +1,34 @@
 /*******************************************************************************
+ * File: npc_manager
+ * Project: tefkernel
+ * Created: 2026/10/29
+ * Author: eternalfuture-e38299
+ * Github: https://github.com/eternalfuture-e38299
+ *
+ * MIT License
+ *
+ * Copyright (c) 2026 eternalfuture-e38299
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ *******************************************************************************/
+
+/*******************************************************************************
  * tefkernel - npc_manager
  *
  * 自定义 NPC 管理：注册 / ID 分配 / 贴图 / SetDefaults / AI 分发。
@@ -10,6 +40,7 @@
 #include "../../tef_api.h"
 #include "../../patchlib/type.h"
 #include "../../tefstd/vector.h"
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -41,8 +72,10 @@ typedef struct terraria_npc_ops_t {
      * 仅替换 AI；UpdateNPC 的位移、重力、帧动画和网络更新仍由原版执行。
      *
      * ai_after_vanilla = true 时：先让原版 AI（按 aiStyle）执行，再回调。
-     * 回调在服务端和客户端都会执行；需要同步的 AI 状态变化由 Mod 按原版
-     * 约定设置 netUpdate，内核不会回滚位移或逐帧强制同步。
+     * 回调在服务端和客户端都会执行。注册了 AI 的自定义 NPC 由内核自动
+     * 同步：服务端回调后若 position/velocity/life/active 发生变化，内核会
+     * 按原版语义设置 netUpdate，发包仍由原版完成；Mod 不需要自己设置。
+     * 客机上的位移以原版同步包为准。
      * @warning instance 由 hook 管理器释放，不要持有
      */
     void (*ai)(terraria_npc_handle_t *current, patch_handle_t instance);
@@ -62,7 +95,40 @@ typedef struct terraria_npc_ops_t {
      * @warning instance 由 hook 管理器释放，不要持有
      */
     void (*on_death)(terraria_npc_handle_t *current, patch_handle_t instance);
+
+    /**
+     * @brief 自然生成的额外条件；在内置时间/深度/群系条件通过后调用
+     * @param player 当前刷怪中心玩家
+     * @return false 时本次不进入生成池
+     * @warning 只在单人模式或多人服务端调用；instance 由 hook 管理器释放，不要持有
+     */
+    bool (*can_spawn)(terraria_npc_handle_t *current, patch_handle_t player);
 } terraria_npc_ops_t;
+
+/* spawn_time / spawn_depth / spawn_biomes 均为位掩码，0 表示不限制。 */
+enum {
+    TEF_NPC_SPAWN_DAY = 1u << 0,
+    TEF_NPC_SPAWN_NIGHT = 1u << 1,
+};
+enum {
+    TEF_NPC_SPAWN_SURFACE = 1u << 0,
+    TEF_NPC_SPAWN_UNDERGROUND = 1u << 1,
+    TEF_NPC_SPAWN_CAVERN = 1u << 2,
+    TEF_NPC_SPAWN_UNDERWORLD = 1u << 3,
+};
+enum {
+    TEF_NPC_SPAWN_FOREST = 1u << 0,
+    TEF_NPC_SPAWN_DESERT = 1u << 1,
+    TEF_NPC_SPAWN_SNOW = 1u << 2,
+    TEF_NPC_SPAWN_JUNGLE = 1u << 3,
+    TEF_NPC_SPAWN_OCEAN = 1u << 4,
+    TEF_NPC_SPAWN_MUSHROOM = 1u << 5,
+    TEF_NPC_SPAWN_HALLOW = 1u << 6,
+    TEF_NPC_SPAWN_CORRUPTION = 1u << 7,
+    TEF_NPC_SPAWN_CRIMSON = 1u << 8,
+    TEF_NPC_SPAWN_METEOR = 1u << 9,
+    TEF_NPC_SPAWN_DUNGEON = 1u << 10,
+};
 
 typedef struct terraria_npc_handle_t {
     const char *parent_modloader_id;   /*<< 所属 modloader id */
@@ -72,6 +138,10 @@ typedef struct terraria_npc_handle_t {
     int frames;                        /*<< 竖向帧数（Main.npcFrameCount[type]），0 = 1 */
     bool ai_after_vanilla;             /*<< true = 原版 AI 先跑，再调用 ai */
     terraria_npc_ops_t npc_ops;
+    float spawn_weight;                  /*<< 自然生成权重；<= 0 禁止自然生成 */
+    uint32_t spawn_time;                 /*<< TEF_NPC_SPAWN_DAY / NIGHT，0 = 不限 */
+    uint32_t spawn_depth;                /*<< SURFACE / UNDERGROUND / CAVERN / UNDERWORLD */
+    uint32_t spawn_biomes;               /*<< 群系位掩码，满足任意一项即可 */
 } terraria_npc_handle_t;
 
 /**

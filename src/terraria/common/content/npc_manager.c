@@ -74,6 +74,14 @@ static patch_handle_t f_player_no_aggro = PATCH_NULL;
 static patch_hook_id_t h_npc_loot = PATCH_HOOK_INVALID_ID;
 static patch_handle_t f_has_room = PATCH_NULL;  /* TownRoomManager._hasRoom */
 static patch_hook_id_t h_ai = PATCH_HOOK_INVALID_ID;
+static patch_hook_id_t h_spawn_an_npc = PATCH_HOOK_INVALID_ID;
+static patch_handle_t f_spawn_day_time = PATCH_NULL;
+static patch_handle_t f_spawn_surface = PATCH_NULL;
+static patch_handle_t f_spawn_underground = PATCH_NULL;
+static patch_handle_t f_spawn_cavern = PATCH_NULL;
+static patch_handle_t f_spawn_ocean = PATCH_NULL;
+static patch_handle_t f_main_players = PATCH_NULL;
+static patch_handle_t f_main_rand = PATCH_NULL;
 #if defined(__ANDROID__)
 static patch_hook_id_t h_lang_get_npc_name = PATCH_HOOK_INVALID_ID;
 #endif
@@ -183,12 +191,9 @@ bool terraria_npc_manager_register_npc(terraria_npc_handle_t *npc_handle) {
                    npc_handle->parent_modloader_id) == 0 &&
             strcmp((*existing)->parent_id, npc_handle->parent_id) == 0 &&
             strcmp((*existing)->internal_name, npc_handle->internal_name) == 0) {
-            npc_handle->runtime_id = (*existing)->runtime_id;
-            *existing = npc_handle;
-            TEKLOG_INFO("npc re-registered: %s.%s id=%d",
-                        npc_handle->parent_id, npc_handle->internal_name,
-                        npc_handle->runtime_id);
-            return true;
+            TEKLOG_ERROR("duplicate npc registration rejected: %s.%s",
+                         npc_handle->parent_id, npc_handle->internal_name);
+            return false;
         }
     }
 
@@ -1217,6 +1222,120 @@ static void npc_loot_postfix(patch_handle_t this, void **args, void *result,
         h->npc_ops.on_death(h, this);
 }
 
+/* ---- 自定义 AI 的自动联机同步 ----
+ *
+ * 只要 Mod 给自定义 NPC 注册了 ai 回调，内核就自动负责同步，Mod 不需要
+ * 接触 netUpdate：
+ *   - 服务端：在回调前后比较消息 23 会携带的状态（position/velocity/
+ *     life/active），发生变化就按原版语义设置 netUpdate。
+ *   - 客机：不设置同步标记，位置以原版同步包为准。
+ *   - 单机：不做额外处理。
+ * 真正的发包仍由原版 NPC.UpdateNetworkCode 负责，内核不构造数据包。 */
+static patch_handle_t f_sync_position = PATCH_NULL;
+static patch_handle_t f_sync_velocity = PATCH_NULL;
+static patch_handle_t f_sync_life = PATCH_NULL;
+static patch_handle_t f_sync_active = PATCH_NULL;
+static patch_handle_t f_sync_ai = PATCH_NULL;
+static patch_handle_t f_sync_net_update = PATCH_NULL;
+static patch_handle_t f_sync_net_mode = PATCH_NULL;
+
+static void ensure_sync_fields(void) {
+    if (patchlib_is_valid(f_sync_net_update) &&
+        patchlib_is_valid(f_sync_net_mode))
+        return;
+    if (patchlib_is_valid(npc_class)) {
+        f_sync_position = patchlib_type_get_field(npc_class, "position");
+        f_sync_velocity = patchlib_type_get_field(npc_class, "velocity");
+        f_sync_life = patchlib_type_get_field(npc_class, "life");
+        f_sync_active = patchlib_type_get_field(npc_class, "active");
+        f_sync_ai = patchlib_type_get_field(npc_class, "ai");
+        f_sync_net_update = patchlib_type_get_field(npc_class, "netUpdate");
+    }
+    if (!patchlib_is_valid(f_sync_net_mode)) {
+        patch_handle_t main_cls = patchlib_type_get_type("Terraria", "Main");
+        if (patchlib_is_valid(main_cls)) {
+            f_sync_net_mode = patchlib_type_get_field(main_cls, "netMode");
+            patchlib_free(main_cls);
+        }
+    }
+}
+
+/* Message 23 also carries ai[0..3]. Read the four floats without allocating
+ * for every NPC every tick. */
+static void read_ai_values(patch_handle_t inst, float values[4]) {
+    memset(values, 0, sizeof(float) * 4);
+    if (!patchlib_is_valid(f_sync_ai))
+        return;
+    patch_handle_t array = PATCH_NULL;
+    patchlib_field_get_value(f_sync_ai, inst, &array);
+    if (!patchlib_is_valid(array))
+        return;
+    for (size_t i = 0; i < 4; ++i)
+        patchlib_array_at(array, i, &values[i]);
+    patchlib_free(array);
+}
+
+static int current_network_mode(void) {
+    int mode = 0;
+    if (patchlib_is_valid(f_sync_net_mode))
+        patchlib_field_get_value(f_sync_net_mode, NULL, &mode);
+    return mode;
+}
+
+static void invoke_custom_ai(terraria_npc_handle_t *h, patch_handle_t inst) {
+    if (!h || !h->npc_ops.ai)
+        return;
+    ensure_sync_fields();
+
+    if (current_network_mode() != 2) {
+        h->npc_ops.ai(h, inst);
+        return;
+    }
+
+    float before_position[2] = {0.0f, 0.0f};
+    float before_velocity[2] = {0.0f, 0.0f};
+    int before_life = 0;
+    bool before_active = false;
+    float before_ai[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (patchlib_is_valid(f_sync_position))
+        patchlib_field_get_value(f_sync_position, inst, before_position);
+    if (patchlib_is_valid(f_sync_velocity))
+        patchlib_field_get_value(f_sync_velocity, inst, before_velocity);
+    if (patchlib_is_valid(f_sync_life))
+        patchlib_field_get_value(f_sync_life, inst, &before_life);
+    if (patchlib_is_valid(f_sync_active))
+        patchlib_field_get_value(f_sync_active, inst, &before_active);
+    read_ai_values(inst, before_ai);
+
+    h->npc_ops.ai(h, inst);
+
+    float after_position[2] = {0.0f, 0.0f};
+    float after_velocity[2] = {0.0f, 0.0f};
+    int after_life = 0;
+    bool after_active = false;
+    float after_ai[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (patchlib_is_valid(f_sync_position))
+        patchlib_field_get_value(f_sync_position, inst, after_position);
+    if (patchlib_is_valid(f_sync_velocity))
+        patchlib_field_get_value(f_sync_velocity, inst, after_velocity);
+    if (patchlib_is_valid(f_sync_life))
+        patchlib_field_get_value(f_sync_life, inst, &after_life);
+    if (patchlib_is_valid(f_sync_active))
+        patchlib_field_get_value(f_sync_active, inst, &after_active);
+    read_ai_values(inst, after_ai);
+
+    const bool changed =
+            memcmp(before_position, after_position, sizeof before_position) != 0 ||
+            memcmp(before_velocity, after_velocity, sizeof before_velocity) != 0 ||
+            memcmp(before_ai, after_ai, sizeof before_ai) != 0 ||
+            before_life != after_life ||
+            before_active != after_active;
+    if (changed && patchlib_is_valid(f_sync_net_update)) {
+        bool update = true;
+        patchlib_field_set_value(f_sync_net_update, inst, &update);
+    }
+}
+
 #if defined(__ANDROID__)
 typedef void (*npc_ai_fn)(void *this);
 static npc_ai_fn g_orig_npc_ai = NULL;
@@ -1246,11 +1365,11 @@ static void npc_ai_detour(void *this) {
 
     if (h->ai_after_vanilla) {
         g_orig_npc_ai(this);
-        h->npc_ops.ai(h, this);
+        invoke_custom_ai(h, this);
         return;
     }
 
-    h->npc_ops.ai(h, this);
+    invoke_custom_ai(h, this);
 }
 #endif
 
@@ -1266,7 +1385,7 @@ static bool ai_prefix(patch_handle_t this, void **args,
     if (h->ai_after_vanilla)
         return false;
 
-    h->npc_ops.ai(h, this);
+    invoke_custom_ai(h, this);
     return true;
 }
 
@@ -1278,7 +1397,7 @@ static void ai_postfix(patch_handle_t this, void **args, void *result,
     terraria_npc_handle_t *h = custom_from_instance(this);
     if (!h || !h->npc_ops.ai || !h->ai_after_vanilla)
         return;
-    h->npc_ops.ai(h, this);
+    invoke_custom_ai(h, this);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1454,8 +1573,8 @@ int terraria_npc_manager_drop_item(const int item_id, const float x,
 #endif
 }
 
-int terraria_npc_manager_spawn(const int runtime_id, const float x,
-                               const float y) {
+static int npc_spawn_with_target(const int runtime_id, const float x,
+                                 const float y, const int target_player) {
     TEKLOG_DEBUG("npc spawn: enter id=%d at (%d,%d)", runtime_id, (int) x, (int) y);
     ensure_local_player_aggro_array();
     resize_player_arrays(g_npc_base,
@@ -1491,7 +1610,7 @@ int terraria_npc_manager_spawn(const int runtime_id, const float x,
     int type = runtime_id;
     int start = 0;
     float ai0 = 0.0f, ai1 = 0.0f, ai2 = 0.0f, ai3 = 0.0f;
-    int target = 255;
+    int target = target_player;
     void *args[10] = {&source, &xi, &yi, &type, &start,
                       &ai0, &ai1, &ai2, &ai3, &target};
     int result = -1;
@@ -1503,6 +1622,177 @@ int terraria_npc_manager_spawn(const int runtime_id, const float x,
     if (!ok)
         return -1;
     return result;
+}
+
+int terraria_npc_manager_spawn(const int runtime_id, const float x,
+                               const float y) {
+    return npc_spawn_with_target(runtime_id, x, y, 255);
+}
+
+/* ------------------------------------------------------------------ */
+/* 自然生成池                                                          */
+/* ------------------------------------------------------------------ */
+
+typedef struct npc_spawn_context_t {
+    patch_handle_t player;
+    bool day;
+    bool surface;
+    bool underground;
+    bool cavern;
+    bool underworld;
+    bool desert, snow, jungle, ocean, mushroom;
+    bool hallow, corruption, crimson, meteor, dungeon;
+} npc_spawn_context_t;
+
+static bool player_zone(patch_handle_t player, const char *name) {
+    patch_handle_t cls = patchlib_type_get_type("Terraria", "Player");
+    patch_handle_t field = patchlib_is_valid(cls)
+            ? patchlib_type_get_field(cls, name) : PATCH_NULL;
+    bool value = false;
+    if (patchlib_is_valid(field))
+        patchlib_field_get_value(field, player, &value);
+    patchlib_free(field);
+    patchlib_free(cls);
+    return value;
+}
+
+static bool npc_spawn_conditions_match(const terraria_npc_handle_t *h,
+                                       const npc_spawn_context_t *ctx) {
+    if (h->spawn_time) {
+        const uint32_t current = ctx->day ? TEF_NPC_SPAWN_DAY : TEF_NPC_SPAWN_NIGHT;
+        if (!(h->spawn_time & current)) return false;
+    }
+    if (h->spawn_depth) {
+        uint32_t current = 0;
+        if (ctx->surface) current |= TEF_NPC_SPAWN_SURFACE;
+        if (ctx->underground) current |= TEF_NPC_SPAWN_UNDERGROUND;
+        if (ctx->cavern) current |= TEF_NPC_SPAWN_CAVERN;
+        if (ctx->underworld) current |= TEF_NPC_SPAWN_UNDERWORLD;
+        if (!(h->spawn_depth & current)) return false;
+    }
+    if (h->spawn_biomes) {
+        uint32_t current = 0;
+        if (ctx->desert) current |= TEF_NPC_SPAWN_DESERT;
+        if (ctx->snow) current |= TEF_NPC_SPAWN_SNOW;
+        if (ctx->jungle) current |= TEF_NPC_SPAWN_JUNGLE;
+        if (ctx->ocean) current |= TEF_NPC_SPAWN_OCEAN;
+        if (ctx->mushroom) current |= TEF_NPC_SPAWN_MUSHROOM;
+        if (ctx->hallow) current |= TEF_NPC_SPAWN_HALLOW;
+        if (ctx->corruption) current |= TEF_NPC_SPAWN_CORRUPTION;
+        if (ctx->crimson) current |= TEF_NPC_SPAWN_CRIMSON;
+        if (ctx->meteor) current |= TEF_NPC_SPAWN_METEOR;
+        if (ctx->dungeon) current |= TEF_NPC_SPAWN_DUNGEON;
+        /* 森林是没有其他基础群系时的默认环境。 */
+        if (!current) current = TEF_NPC_SPAWN_FOREST;
+        if (!(h->spawn_biomes & current)) return false;
+    }
+    return !h->npc_ops.can_spawn || h->npc_ops.can_spawn((terraria_npc_handle_t *)h,
+                                                          ctx->player);
+}
+
+static bool spawn_an_npc_prefix(patch_handle_t this, void **args,
+                                const patch_method_signature_t *sig_info,
+                                void *result) {
+    (void)sig_info; (void)result;
+    if (!args || !args[0] || !args[1] || !args[5]) return false;
+    int net_mode = 0;
+    patchlib_field_get_value(f_sync_net_mode, PATCH_NULL, &net_mode);
+    if (net_mode == 1 || tefstd_vector_size(&g_terraria_npc_registry) == 0)
+        return false;
+
+    const int target = *(int *)args[5];
+    patch_handle_t players = PATCH_NULL;
+    patchlib_field_get_value(f_main_players, PATCH_NULL, &players);
+    npc_spawn_context_t ctx = {0};
+    if (patchlib_is_valid(players) && target >= 0 &&
+        (size_t)target < patchlib_array_length(players))
+        patchlib_array_at(players, (size_t)target, &ctx.player);
+    if (!patchlib_is_valid(ctx.player)) {
+        patchlib_free(players);
+        return false;
+    }
+    bool value = false;
+    patchlib_field_get_value(f_spawn_day_time, this, &value); ctx.day = value;
+    value = false; patchlib_field_get_value(f_spawn_surface, this, &value); ctx.surface = value;
+    value = false; patchlib_field_get_value(f_spawn_underground, this, &value); ctx.underground = value;
+    value = false; patchlib_field_get_value(f_spawn_cavern, this, &value); ctx.cavern = value;
+    value = false; patchlib_field_get_value(f_spawn_ocean, this, &value); ctx.ocean = value;
+    ctx.underworld = player_zone(ctx.player, "ZoneUnderworldHeight");
+    if (ctx.underworld) { ctx.surface = ctx.underground = ctx.cavern = false; }
+    ctx.desert = player_zone(ctx.player, "ZoneDesert");
+    ctx.snow = player_zone(ctx.player, "ZoneSnow");
+    ctx.jungle = player_zone(ctx.player, "ZoneJungle");
+    ctx.ocean = ctx.ocean || player_zone(ctx.player, "ZoneBeach");
+    ctx.mushroom = player_zone(ctx.player, "ZoneGlowshroom");
+    ctx.hallow = player_zone(ctx.player, "ZoneHallow");
+    ctx.corruption = player_zone(ctx.player, "ZoneCorrupt");
+    ctx.crimson = player_zone(ctx.player, "ZoneCrimson");
+    ctx.meteor = player_zone(ctx.player, "ZoneMeteor");
+    ctx.dungeon = player_zone(ctx.player, "ZoneDungeon");
+
+    const size_t count = tefstd_vector_size(&g_terraria_npc_registry);
+    bool *eligible = count ? calloc(count, sizeof(bool)) : NULL;
+    if (count && !eligible) {
+        patchlib_free(ctx.player);
+        patchlib_free(players);
+        return false;
+    }
+    float total = 1.0f; /* 原版 SpawnAnNPC 的回退权重。 */
+    for (size_t i = 0; i < count; ++i) {
+        terraria_npc_handle_t **pp = tefstd_vector_at(&g_terraria_npc_registry, i);
+        if (pp && *pp && (*pp)->runtime_id >= 0 && (*pp)->spawn_weight > 0.0f &&
+            npc_spawn_conditions_match(*pp, &ctx)) {
+            eligible[i] = true;
+            total += (*pp)->spawn_weight;
+        }
+    }
+    terraria_npc_handle_t *selected = NULL;
+    if (total > 1.0f) {
+        patch_handle_t random = PATCH_NULL;
+        patchlib_field_get_value(f_main_rand, PATCH_NULL, &random);
+        /* Main.rand 是 UnifiedRandom，并不继承 System.Random；必须按实际
+         * 声明类型查找 NextDouble，否则 Mono 反射会拒绝该目标实例。 */
+        patch_handle_t random_cls = patchlib_type_get_type("Terraria.Utilities", "UnifiedRandom");
+        patch_handle_t next_double = patchlib_is_valid(random_cls)
+                ? patchlib_type_get_method_by_param_count(random_cls, "NextDouble", 0)
+                : PATCH_NULL;
+        double roll = 0.0;
+        if (patchlib_is_valid(random) && patchlib_is_valid(next_double) &&
+            patchlib_method_invoke_args(next_double, random, &roll, NULL)) {
+            double cursor = roll * total;
+            if (cursor >= 1.0) {
+                cursor -= 1.0;
+                for (size_t i = 0; i < count; ++i) {
+                    terraria_npc_handle_t **pp = tefstd_vector_at(&g_terraria_npc_registry, i);
+                    if (!eligible[i]) continue;
+                    if (cursor < (*pp)->spawn_weight) { selected = *pp; break; }
+                    cursor -= (*pp)->spawn_weight;
+                }
+            }
+        }
+        patchlib_free(next_double);
+        patchlib_free(random_cls);
+        patchlib_free(random);
+    }
+
+    bool skip = false;
+    if (selected) {
+        /* 复用已验证的静态 NPC.NewNPC 路径。Spawner.SpawnNPC 的实例
+         * runtime-invoke 在桌面 Mono 上会发生目标类型不匹配；NewNPC 同样
+         * 设置 spawnNeedsSyncing，返回 TrySpawnAnNPC 后由原版统一同步。 */
+        const int x = *(int *)args[0] * 16 + 8;
+        const int y = *(int *)args[1] * 16;
+        skip = npc_spawn_with_target(selected->runtime_id, (float)x, (float)y,
+                                     target) >= 0;
+        if (skip)
+            TEKLOG_INFO("npc natural spawn: type=%d target=%d tile=(%d,%d)",
+                        selected->runtime_id, target,
+                        *(int *)args[0], *(int *)args[1]);
+    }
+    free(eligible);
+    patchlib_free(ctx.player);
+    patchlib_free(players);
+    return skip;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1578,6 +1868,9 @@ void terraria_npc_manager_init(void) {
     patch_handle_t main_cls = patchlib_type_get_type("Terraria", "Main");
     if (patchlib_is_valid(main_cls)) {
         f_npc_frame_count = patchlib_type_get_field(main_cls, "npcFrameCount");
+        f_main_players = patchlib_type_get_field(main_cls, "player");
+        f_main_rand = patchlib_type_get_field(main_cls, "rand");
+        f_sync_net_mode = patchlib_type_get_field(main_cls, "netMode");
 #if defined(__ANDROID__)
         f_main_sprite_batch = patchlib_type_get_field(main_cls, "spriteBatch");
         /* 手机端 screenPosition 是静态属性，不是字段 */
@@ -1604,6 +1897,23 @@ void terraria_npc_manager_init(void) {
                     (void *) f_npc_behind_tiles);
 #endif
         patchlib_free(main_cls);
+    }
+
+    patch_handle_t spawner_cls = patchlib_type_get_inner_type(npc_class, "Spawner");
+    if (patchlib_is_valid(spawner_cls)) {
+        f_spawn_day_time = patchlib_type_get_field(spawner_cls, "dayTime");
+        f_spawn_surface = patchlib_type_get_field(spawner_cls, "surfaceSpawn");
+        f_spawn_underground = patchlib_type_get_field(spawner_cls, "underGround");
+        f_spawn_cavern = patchlib_type_get_field(spawner_cls, "deeperThanRockLayer");
+        f_spawn_ocean = patchlib_type_get_field(spawner_cls, "isOcean");
+        patch_handle_t spawn_an_npc = patchlib_type_get_method_by_param_count(
+                spawner_cls, "SpawnAnNPC", 6);
+        if (patchlib_is_valid(spawn_an_npc))
+            h_spawn_an_npc = patchlib_install_prepost_hook(
+                    spawn_an_npc, spawn_an_npc_prefix, NULL);
+        patchlib_free(spawn_an_npc);
+        patchlib_free(spawner_cls);
+        TEKLOG_INFO("npc: natural spawn pool hook=%d", (int)h_spawn_an_npc);
     }
 
     patch_handle_t set_defaults = patchlib_type_get_method_by_param_count(
@@ -1688,6 +1998,10 @@ void terraria_npc_manager_init(void) {
 }
 
 void terraria_npc_manager_destroy(void) {
+    if (h_spawn_an_npc != PATCH_HOOK_INVALID_ID) {
+        patchlib_uninstall_hook(h_spawn_an_npc);
+        h_spawn_an_npc = PATCH_HOOK_INVALID_ID;
+    }
     if (h_set_defaults != PATCH_HOOK_INVALID_ID) {
         patchlib_uninstall_hook(h_set_defaults);
         h_set_defaults = PATCH_HOOK_INVALID_ID;
