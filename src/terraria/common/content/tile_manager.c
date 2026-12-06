@@ -837,37 +837,45 @@ static void resize_tile_merge(patch_handle_t main_type, int new_size) {
         TEKLOG_INFO("tile merge: outer %zu -> %d", old_size, new_size);
     }
 
-    patch_handle_t bool_type = patchlib_get_basic_type(PATCH_BOOL);
-    if (patchlib_is_valid(outer) && patchlib_is_valid(bool_type)) {
-        for (int i = 0; i < new_size; ++i) {
-            patch_handle_t row = PATCH_NULL;
-            if ((size_t)i < old_size) {
-                patchlib_array_at(outer, (size_t)i, &row);
-            }
-
-            patch_handle_t new_row = PATCH_NULL;
-            if (patchlib_is_valid(row)) {
-                if (patchlib_array_length(row) < (size_t)new_size) {
-                    new_row = patchlib_array_resize(
-                            row, (size_t)new_size, PATCH_NULL);
-                }
-            } else {
-                new_row = patchlib_array_create(
-                        (size_t)new_size, bool_type);
-            }
-
-            if (patchlib_is_valid(new_row)) {
-                patchlib_array_set(outer, (size_t)i, &new_row);
-                patchlib_free(new_row);
-            }
-            if (patchlib_is_valid(row)) {
-                patchlib_free(row);
-            }
+    /* WorldGen 直接取 tileMerge[type]；外层够长时，行也可能是 null。 */
+    patch_handle_t bool_type = PATCH_NULL;
+    bool complete = true;
+    for (size_t i = 0; i < (size_t)new_size; ++i) {
+        patch_handle_t row = PATCH_NULL;
+        if (i < old_size) {
+            patchlib_array_at(old_outer, i, &row);
         }
 
-        if (outer != old_outer) {
-            patchlib_field_set_value(merge_field, PATCH_NULL, &outer);
+        patch_handle_t new_row = PATCH_NULL;
+        if (patchlib_is_valid(row)) {
+            const size_t row_size = patchlib_array_length(row);
+            if (row_size < (size_t)new_size) {
+                new_row = patchlib_array_resize(row, (size_t)new_size, PATCH_NULL);
+            }
+            patchlib_free(row);
+            if (row_size >= (size_t)new_size) {
+                continue;
+            }
+        } else {
+            if (!patchlib_is_valid(bool_type)) {
+                bool_type = patchlib_get_basic_type(PATCH_BOOL);
+            }
+            new_row = patchlib_array_create((size_t)new_size, bool_type);
         }
+
+        complete = patchlib_is_valid(new_row) &&
+                   patchlib_array_set(outer, i, &new_row);
+        if (patchlib_is_valid(new_row)) {
+            patchlib_free(new_row);
+        }
+        if (!complete) {
+            TEKLOG_ERROR("tile merge: row %zu resize to %d failed", i, new_size);
+            break;
+        }
+    }
+
+    if (complete && outer != old_outer) {
+        patchlib_field_set_value(merge_field, PATCH_NULL, &outer);
     }
 
     if (patchlib_is_valid(bool_type)) {
@@ -3746,6 +3754,7 @@ static patch_hook_id_t h_player_tile_use = PATCH_HOOK_INVALID_ID;
 static patch_hook_id_t h_tile_object_place = PATCH_HOOK_INVALID_ID;
 static patch_hook_id_t h_world_kill_tile = PATCH_HOOK_INVALID_ID;
 static patch_hook_id_t h_tile_load_textures = PATCH_HOOK_INVALID_ID;
+static patch_hook_id_t h_setup_tile_merge = PATCH_HOOK_INVALID_ID;
 static patch_hook_id_t h_interaction_range = PATCH_HOOK_INVALID_ID;
 static patch_hook_id_t h_smart_interact = PATCH_HOOK_INVALID_ID;
 static patch_hook_id_t h_setup_aim = PATCH_HOOK_INVALID_ID;
@@ -5232,6 +5241,26 @@ static void tile_load_textures_postfix(patch_handle_t this, void **args,
 
 /* ---------------- 生命周期 ---------------- */
 
+static void setup_tile_merge_postfix(patch_handle_t this, void **args,
+                                     void *result,
+                                     const patch_method_signature_t *sig) {
+    (void)this;
+    (void)args;
+    (void)result;
+    (void)sig;
+
+    if (g_tile_capacity <= g_vanilla_tile_count) {
+        return;
+    }
+
+    /* 原版 SetupTileMerge 会替换整张表，之前扩出的自定义行需补回。 */
+    patch_handle_t main_type = patchlib_type_get_type("Terraria", "Main");
+    if (patchlib_is_valid(main_type)) {
+        resize_tile_merge(main_type, g_tile_capacity);
+        patchlib_free(main_type);
+    }
+}
+
 void terraria_tile_manager_init(void) {
     tefstd_vector_init(
             &g_terraria_tile_registry,
@@ -5288,6 +5317,18 @@ void terraria_tile_manager_init(void) {
 #if defined(__ANDROID__)
         patchlib_free(player_type);
 #endif
+    }
+
+    patch_handle_t main_type = patchlib_type_get_type("Terraria", "Main");
+    if (patchlib_is_valid(main_type)) {
+        patch_handle_t setup = patchlib_type_get_method_by_param_count(
+                main_type, "SetupTileMerge", 0);
+        if (patchlib_is_valid(setup)) {
+            h_setup_tile_merge = patchlib_install_prepost_hook(
+                    setup, NULL, setup_tile_merge_postfix);
+            patchlib_free(setup);
+        }
+        patchlib_free(main_type);
     }
 
     /* WorldGen：掉落 / 粒子 / 音效 / 多格物体的 framing 检查 */
@@ -5401,6 +5442,7 @@ void terraria_tile_manager_destroy(void) {
         &h_tile_object_place,
         &h_world_kill_tile,
         &h_tile_load_textures,
+        &h_setup_tile_merge,
         &h_interaction_range,
         &h_smart_interact,
         &h_setup_aim,

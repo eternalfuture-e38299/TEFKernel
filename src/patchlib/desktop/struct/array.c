@@ -64,10 +64,7 @@ bool patchlib_array_set(patch_handle_t array, const size_t index, void *new_valu
         return false;
     }
 
-    il2cpp_array_set(array, index, new_value);
-
-    TEKLOG_DEBUG("Array element set successfully");
-    return true;
+    return il2cpp_array_set(array, index, new_value);
 }
 
 bool patchlib_array_fill(patch_handle_t array, void *value) {
