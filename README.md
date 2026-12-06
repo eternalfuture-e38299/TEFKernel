@@ -12,7 +12,7 @@ TEFKernel 在设计之初就考虑了广泛的兼容性，目前已完整支持�
 
 | 平台           | 支持架构                               | 加载器实现                 | 运行时后端    |
 |:---------------|:---------------------------------------|:---------------------------|:--------------|
-| **🤖 Android** | ARM64 (arm64-v8a), ARM32 (armeabi-v7a) | Java + ContentProvider     | IL2CPP        |
+| **🤖 Android** | ARM64 (arm64-v8a) | Java + ContentProvider     | IL2CPP        |
 | **🪟 Windows** | x86_64, x86                            | C# (.NET Framework / .NET) | Mono / DotNet |
 | **🐧 Linux**   | x86_64, x86                            | C# (.NET Core / Mono)      | Mono / DotNet |
 | **🍎 macOS**   | x86_64, ARM64 (Apple Silicon)          | C# (.NET Core / Mono)      | Mono / DotNet |

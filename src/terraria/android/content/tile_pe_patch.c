@@ -26,7 +26,6 @@
 typedef struct {
     uintptr_t start;
     uintptr_t end;
-    bool thumb;
     const char *class_name;
     const char *method_name;
 } method_range_t;
@@ -37,14 +36,6 @@ typedef const void *(*image_class_t)(const void *image, size_t index);
 static int g_applied_total;
 static bool g_initialized;
 static void *g_il2cpp_handle;
-
-static uintptr_t normalize_address(void *address) {
-    uintptr_t result = (uintptr_t)address;
-#if defined(__arm__)
-    result &= ~(uintptr_t)1;
-#endif
-    return result;
-}
 
 static bool is_tile_related_method(const char *namespace_name,
                                    const char *class_name,
@@ -186,245 +177,6 @@ static int patch_arm64_range(uintptr_t start, uintptr_t end,
     return patched;
 }
 
-static bool arm_is_cmp_immediate(uint32_t instruction,
-                                 unsigned *immediate) {
-    if ((instruction & 0x0ff00000u) != 0x03500000u) {
-        return false;
-    }
-    if (immediate) {
-        *immediate = instruction & 0xfffu;
-    }
-    return true;
-}
-
-static bool arm_is_conditional_branch(uint32_t instruction) {
-    const unsigned condition = instruction >> 28;
-    return condition != 0xf &&
-           (instruction & 0x0e000000u) == 0x0a000000u;
-}
-
-static unsigned arm_condition(uint32_t instruction) {
-    return instruction >> 28;
-}
-
-static int patch_arm_range(uintptr_t start, uintptr_t end,
-                           int old_count, int new_count) {
-    if (new_count <= 0 || new_count > 0xfff) {
-        return 0;
-    }
-
-    int patched = 0;
-    for (uintptr_t address = start; address + sizeof(uint32_t) <= end;
-         address += 4) {
-        uint32_t instruction = 0;
-        memcpy(&instruction, (const void *)address,
-               sizeof(instruction));
-
-        unsigned immediate = 0;
-        if (!arm_is_cmp_immediate(instruction, &immediate)) {
-            continue;
-        }
-
-        int replacement_value = 0;
-        if ((int)immediate == old_count) {
-            replacement_value = new_count;
-        } else if ((int)immediate == old_count - 1) {
-            replacement_value = new_count - 1;
-        } else {
-            continue;
-        }
-
-        bool has_conditional_branch = false;
-        const bool checking_count_minus_one =
-                (int)immediate == old_count - 1;
-        for (uintptr_t next = address + 4;
-             next <= address + 12 && next + 4 <= end;
-             next += 4) {
-            uint32_t branch = 0;
-            memcpy(&branch, (const void *)next, sizeof(branch));
-            if (arm_is_conditional_branch(branch) &&
-                is_count_bound_condition(
-                        arm_condition(branch),
-                        checking_count_minus_one)) {
-                has_conditional_branch = true;
-                break;
-            }
-        }
-        if (!has_conditional_branch) {
-            continue;
-        }
-
-        const uint32_t replacement =
-                (instruction & ~0xfffu) |
-                (uint32_t)replacement_value;
-        if (write_executable(address, &replacement,
-                             sizeof(replacement))) {
-            patched++;
-            TEKLOG_INFO(
-                    "tile PE: ARM compare patched at 0x%zx, %u -> %d",
-                    (size_t)(address - start), immediate,
-                    replacement_value);
-        }
-    }
-    return patched;
-}
-
-static unsigned rotate_right(unsigned value, unsigned amount) {
-    amount &= 31;
-    if (!amount) {
-        return value;
-    }
-    return (value >> amount) | (value << (32 - amount));
-}
-
-static int thumb_decode_imm12(unsigned code) {
-    if (code < 4) {
-        return code == 0 ? 0 : (0xff << (8 * (code - 1)));
-    }
-
-    const unsigned unrotated = (code & 0x7f) | 0x80;
-    return (int)rotate_right(unrotated, code >> 7);
-}
-
-static int thumb_encode_imm12(unsigned value) {
-    for (unsigned rotation = 0; rotation < 32; ++rotation) {
-        const unsigned unrotated =
-                rotate_right(value, 32 - rotation);
-        if (unrotated <= 0xff && (unrotated & 0x80)) {
-            const unsigned code =
-                    (rotation << 7) | (unrotated & 0x7f);
-            if (code >= 4) {
-                return (int)code;
-            }
-        }
-    }
-    return -1;
-}
-
-static bool thumb_is_conditional_branch(uint16_t instruction) {
-    const unsigned condition = (instruction >> 8) & 0xf;
-    return (instruction & 0xf000) == 0xd000 && condition < 0xe;
-}
-
-static unsigned thumb_condition(uint16_t instruction) {
-    return (instruction >> 8) & 0xf;
-}
-
-static bool thumb_is_conditional_branch_wide(uint16_t first,
-                                             uint16_t second) {
-    return (first & 0xf800) == 0xf000 &&
-           (second & 0xd000) == 0x8000;
-}
-
-static bool thumb_is_32bit(uint16_t instruction) {
-    const unsigned top = instruction >> 11;
-    return top == 0x1d || top == 0x1e || top == 0x1f;
-}
-
-static int patch_thumb_range(uintptr_t start, uintptr_t end,
-                             int old_count, int new_count) {
-    int patched = 0;
-    const int encoded_new = thumb_encode_imm12((unsigned)new_count);
-    const int encoded_replaced =
-            thumb_encode_imm12((unsigned)(new_count - 1));
-
-    for (uintptr_t address = start;
-         address + 4 <= end;
-         address += 2) {
-        uint16_t first = 0;
-        uint16_t second = 0;
-        memcpy(&first, (const void *)address, sizeof(first));
-        memcpy(&second, (const void *)(address + 2),
-               sizeof(second));
-
-        if ((first & 0xfff0) != 0xf5b0 ||
-            (second & 0x0f00) != 0x0f00) {
-            continue;
-        }
-
-        const int immediate =
-                thumb_decode_imm12(second & 0x0fff);
-        int encoded = -1;
-        int replacement_value = 0;
-        if (immediate == old_count) {
-            encoded = encoded_new;
-            replacement_value = new_count;
-        } else if (immediate == old_count - 1) {
-            encoded = encoded_replaced;
-            replacement_value = new_count - 1;
-        } else {
-            continue;
-        }
-
-        uintptr_t branch_address = 0;
-        size_t branch_size = 0;
-        const bool checking_count_minus_one =
-                immediate == old_count - 1;
-        uintptr_t next = address + 4;
-        while (next < address + 20 && next + 2 <= end) {
-            uint16_t branch_first = 0;
-            memcpy(&branch_first, (const void *)next,
-                   sizeof(branch_first));
-            if (thumb_is_conditional_branch(branch_first) &&
-                is_count_bound_condition(
-                        thumb_condition(branch_first),
-                        checking_count_minus_one)) {
-                branch_address = next;
-                branch_size = sizeof(branch_first);
-                break;
-            }
-
-            if (thumb_is_32bit(branch_first) &&
-                next + 4 <= end) {
-                uint16_t branch_second = 0;
-                memcpy(&branch_second,
-                       (const void *)(next + 2),
-                       sizeof(branch_second));
-                if (thumb_is_conditional_branch_wide(
-                            branch_first, branch_second) &&
-                    is_count_bound_condition(
-                            thumb_condition(branch_first),
-                            checking_count_minus_one)) {
-                    branch_address = next;
-                    branch_size = 4;
-                    break;
-                }
-                next += 4;
-            } else {
-                next += 2;
-            }
-        }
-        if (!branch_address) {
-            continue;
-        }
-
-        bool changed = false;
-        if (encoded >= 0) {
-            const uint16_t compare =
-                    (uint16_t)(0x7000 | encoded);
-            changed = write_executable(
-                    address + 2, &compare, sizeof(compare));
-        } else if (branch_size == 2) {
-            const uint16_t nop = 0xbf00;
-            changed = write_executable(
-                    branch_address, &nop, sizeof(nop));
-        } else {
-            const uint16_t nop[2] = {0xf3af, 0x8000};
-            changed = write_executable(
-                    branch_address, nop, sizeof(nop));
-        }
-
-        if (changed) {
-            patched++;
-            TEKLOG_INFO(
-                    "tile PE: Thumb compare patched at 0x%zx, %d -> %d",
-                    (size_t)(address - start), immediate,
-                    replacement_value);
-        }
-    }
-    return patched;
-}
-
 static int compare_method_ranges(const void *left, const void *right) {
     const method_range_t *a = (const method_range_t *)left;
     const method_range_t *b = (const method_range_t *)right;
@@ -515,7 +267,7 @@ static method_range_t *collect_methods(
                 }
 
                 const uintptr_t normalized =
-                        normalize_address(entry);
+                        (uintptr_t)entry;
                 Dl_info image_info = {0};
                 if (!dladdr((const void *)normalized,
                             &image_info) ||
@@ -563,7 +315,6 @@ static method_range_t *collect_methods(
                 ranges[count++] = (method_range_t){
                     .start = normalized,
                     .end = 0,
-                    .thumb = ((uintptr_t)entry & 1u) != 0,
                     .class_name = class_name,
                     .method_name = method_name
                 };
@@ -617,10 +368,6 @@ static method_range_t *collect_methods(
 }
 
 bool terraria_tile_pe_patch_init(void) {
-#if !defined(__aarch64__) && !defined(__arm__)
-    TEKLOG_WARN("tile PE: unsupported CPU architecture");
-    return false;
-#else
     g_il2cpp_handle = xdl_open("libil2cpp.so", XDL_DEFAULT);
     if (!g_il2cpp_handle) {
         TEKLOG_WARN("tile PE: libil2cpp.so not found");
@@ -629,7 +376,6 @@ bool terraria_tile_pe_patch_init(void) {
     g_initialized = true;
     TEKLOG_INFO("tile PE: automatic method scanner enabled");
     return true;
-#endif
 }
 
 void terraria_tile_pe_patch_apply(int vanilla_count,
@@ -668,20 +414,10 @@ void terraria_tile_pe_patch_apply(int vanilla_count,
             continue;
         }
 
-        int method_patched = 0;
-#if defined(__aarch64__)
-        method_patched = patch_arm64_range(
+        const int method_patched = patch_arm64_range(
                 method->start, method->end,
                 g_applied_total, total_tiles);
-#elif defined(__arm__)
-        method_patched = method->thumb
-                ? patch_thumb_range(
-                        method->start, method->end,
-                        g_applied_total, total_tiles)
-                : patch_arm_range(
-                        method->start, method->end,
-                        g_applied_total, total_tiles);
-#endif
+
         if (method_patched > 0) {
             patched += method_patched;
             TEKLOG_INFO(

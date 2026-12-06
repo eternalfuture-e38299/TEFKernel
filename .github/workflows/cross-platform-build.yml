@@ -194,38 +194,6 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  android-arm32:
-    name: Build Android ARM32
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      
-      - name: Setup Android NDK
-        uses: nttld/setup-ndk@v1
-        id: setup-ndk
-        with:
-          ndk-version: r28
-          
-      - name: Set NDK environment
-        run: echo "ANDROID_NDK_HOME=${{ steps.setup-ndk.outputs.ndk-path }}" >> $GITHUB_ENV
-        
-      - name: Configure
-        run: |
-          TOOLCHAIN_FILE="${{ steps.setup-ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake"
-          cmake --preset ci-android-arm32-release \
-                -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN_FILE"
-        
-      - name: Build
-        run: cmake --build --preset ci-android-arm32-release
-        
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: intermediate-android-arm32
-          path: build/ci-android-arm32-release/libtefkernel.android.armeabi-v7a.so
-          if-no-files-found: error
-          retention-days: 1
-
   tefloader-android:
     name: Build TefLoader Android DEX
     runs-on: ubuntu-latest
@@ -299,7 +267,6 @@ jobs:
       - macos-x86_64
       - macos-arm64
       - android-arm64
-      - android-arm32
       - tefloader-android
       - tefloader-net
     steps:
@@ -319,7 +286,7 @@ jobs:
         run: |
           mkdir -p staging/kernel staging/tefloader-net dist
 
-          # 1. 组装 tefkernel.zip (info.json + 8 个平台的共享库)
+          # 1. 组装 tefkernel.zip (info.json + 7 个平台的共享库)
           cp info.json staging/kernel/
           cp intermediates/intermediate-linux-x86_64/libtefkernel.linux.x86_64.so staging/kernel/
           cp intermediates/intermediate-linux-x86/libtefkernel.linux.x86.so staging/kernel/
@@ -328,9 +295,8 @@ jobs:
           cp intermediates/intermediate-macos-x86_64/libtefkernel.mac.x86_64.dylib staging/kernel/
           cp intermediates/intermediate-macos-arm64/libtefkernel.mac.arm64.dylib staging/kernel/
           cp intermediates/intermediate-android-arm64/libtefkernel.android.arm64-v8a.so staging/kernel/
-          cp intermediates/intermediate-android-arm32/libtefkernel.android.armeabi-v7a.so staging/kernel/
 
-          # 严格校验所有 9 个文件存在且非空
+          # 严格校验所有 8 个文件存在且非空
           for f in info.json \
                    libtefkernel.linux.x86_64.so \
                    libtefkernel.linux.x86.so \
@@ -338,8 +304,7 @@ jobs:
                    libtefkernel.windows.x86.dll \
                    libtefkernel.mac.x86_64.dylib \
                    libtefkernel.mac.arm64.dylib \
-                   libtefkernel.android.arm64-v8a.so \
-                   libtefkernel.android.armeabi-v7a.so; do
+                   libtefkernel.android.arm64-v8a.so; do
             if [ ! -s "staging/kernel/$f" ]; then
               echo "Error: missing or empty staging/kernel/$f"
               exit 1

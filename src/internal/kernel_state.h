@@ -71,7 +71,7 @@ extern char* tefkernel_working_dir;  ///< 工作目录
 
 // Android
 #define TEFPKG_ID_DYLIB_ANDROID_ARM64    1
-#define TEFPKG_ID_DYLIB_ANDROID_ARM32    2
+// 条目 2 为旧 Android ARM32 包格式保留。
 
 // Linux
 #define TEFPKG_ID_DYLIB_LINUX_X64        3
@@ -94,8 +94,8 @@ extern char* tefkernel_working_dir;  ///< 工作目录
 #if defined(TEF_PLATFORM_ANDROID)
     #if defined(TEF_ARCH_ARM64)
         #define TEFPKG_ID_DYLIB TEFPKG_ID_DYLIB_ANDROID_ARM64
-    #elif defined(TEF_ARCH_ARM32)
-        #define TEFPKG_ID_DYLIB TEFPKG_ID_DYLIB_ANDROID_ARM32
+    #else
+        #error "Android 仅支持 ARM64"
     #endif
 #elif defined(TEF_PLATFORM_LINUX)
     #if defined(TEF_ARCH_X64)

@@ -611,7 +611,6 @@ API_EXPORT const ml_ops_t* API_CALL ml_create(void) {
 
 ```text
 libloader.android.arm64.so
-libloader.android.arm.so
 libloader.linux.x64.so
 libloader.linux.x86.so
 loader.windows.x64.dll

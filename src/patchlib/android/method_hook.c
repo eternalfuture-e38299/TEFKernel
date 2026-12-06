@@ -79,13 +79,7 @@ static void init_g_hooks(void) {
         return;
     }
 
-#if defined(__aarch64__)
     TEKLOG_INFO("Initializing hook system for ARM64");
-#elif defined(__arm__)
-    TEKLOG_INFO("Initializing hook system for ARM32");
-#else
-    TEKLOG_INFO("Initializing hook system");
-#endif
 
     tefstd_vector_init(&g_hooks.hook_handles, sizeof(patchlib_hook_handle_t *));
     tefstd_hashmap_init(&g_hooks.hooks, sizeof(patch_hook_id_t), sizeof(patchlib_hook_node_t *));
@@ -161,19 +155,8 @@ static void *allocate_executable_memory(const size_t size) {
 
     const size_t mapped_size = (size + page_size - 1) & ~(page_size - 1);
 
-    size_t alignment;
-    const char *arch_name;
-
-#if defined(__aarch64__)
-    alignment = 16;
-    arch_name = "ARM64";
-#elif defined(__arm__)
-    alignment = 8;
-    arch_name = "ARM32";
-#else
-    alignment = 16;
-    arch_name = "Unknown";
-#endif
+    const size_t alignment = 16;
+    const char *arch_name = "ARM64";
 
     TEKLOG_DEBUG("Allocating executable memory for %s: size=%zu, page_size=%ld, alignment=%zu",
                  arch_name, size, page_size, alignment);
@@ -347,16 +330,8 @@ static bool create_closure_from_signature(patchlib_hook_handle_t *handle) {
     if (il2cpp_method_is_generic(handle->method))
         arg_types[arg_index++] = &ffi_type_pointer;
 
-    ffi_abi abi = FFI_DEFAULT_ABI;
-#if defined(__aarch64__)
-    abi = FFI_SYSV;
+    const ffi_abi abi = FFI_SYSV;
     TEKLOG_DEBUG("Using FFI_SYSV ABI for ARM64");
-#elif defined(__arm__)
-    abi = FFI_SYSV;
-    TEKLOG_DEBUG("Using FFI_SYSV ABI for ARM32");
-#else
-    TEKLOG_DEBUG("Using FFI_DEFAULT_ABI");
-#endif
 
     ffi_status status = ffi_prep_cif(&handle->cif, abi, total_args, re_type, arg_types);
     if (status != FFI_OK) {

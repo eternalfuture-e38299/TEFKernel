@@ -7,6 +7,7 @@
  *******************************************************************************/
 
 #include "internal/terraria/content/npc_manager.h"
+#include "internal/terraria/content/npc_town.h"
 #include "internal/log.h"
 #include "internal/terraria/content/item_manager.h"
 #include "internal/terraria/entity.h"
@@ -214,6 +215,7 @@ bool terraria_npc_manager_unregister_npc_by_id(const int runtime_id) {
         if (!pp || !*pp)
             continue;
         if ((*pp)->runtime_id == runtime_id) {
+            npc_town_forget(*pp);
             const bool removed =
                     tefstd_vector_erase(&g_terraria_npc_registry, i, NULL);
             if (removed)
@@ -233,6 +235,7 @@ bool terraria_npc_manager_unregister_npc(terraria_npc_handle_t *npc_handle) {
                 tefstd_vector_at(&g_terraria_npc_registry, i);
         if (!pp || *pp != npc_handle)
             continue;
+        npc_town_forget(npc_handle);
         const bool removed =
                 tefstd_vector_erase(&g_terraria_npc_registry, i, NULL);
         if (removed && g_ids_assigned)
@@ -998,6 +1001,7 @@ static void set_defaults_postfix(patch_handle_t this, void **args, void *result,
     resize_player_arrays(g_npc_base, g_npc_base + (int) count);
     if (h->npc_ops.set_defaults)
         h->npc_ops.set_defaults(h, this);
+    npc_town_apply_defaults(h, this);
 
     /* Vanilla UpdateNPC indexes NoMultiplayerSmoothingByAI[aiStyle]. tML
      * bounds-checks that access; use the preceding per-type short circuit
@@ -1801,6 +1805,7 @@ static bool spawn_an_npc_prefix(patch_handle_t this, void **args,
 
 void terraria_npc_manager_init(void) {
     tefstd_vector_init(&g_terraria_npc_registry, sizeof(terraria_npc_handle_t *));
+    npc_town_init();
 
     npc_class = patchlib_type_get_type("Terraria", "NPC");
     if (!patchlib_is_valid(npc_class)) {
@@ -1998,6 +2003,7 @@ void terraria_npc_manager_init(void) {
 }
 
 void terraria_npc_manager_destroy(void) {
+    npc_town_destroy();
     if (h_spawn_an_npc != PATCH_HOOK_INVALID_ID) {
         patchlib_uninstall_hook(h_spawn_an_npc);
         h_spawn_an_npc = PATCH_HOOK_INVALID_ID;

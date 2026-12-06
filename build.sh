@@ -14,6 +14,7 @@ CLEAN=0
 BUILD_KERNEL=1
 BUILD_LOADER_NET=1
 BUILD_LOADER_ANDROID=1
+BUILD_ANDROID_KERNEL=1
 
 usage() {
     cat <<'EOF'
@@ -83,6 +84,7 @@ while (($#)); do
             shift
             ;;
         --skip-android)
+            BUILD_ANDROID_KERNEL=0
             BUILD_LOADER_ANDROID=0
             shift
             ;;
@@ -112,7 +114,6 @@ if ((CLEAN)); then
         "$ROOT/build/ci-macos-x86_64-release" \
         "$ROOT/build/ci-macos-arm64-release" \
         "$ROOT/build/ci-android-arm64-release" \
-        "$ROOT/build/ci-android-arm32-release" \
         "$ROOT/tefloader/net/bin" \
         "$ROOT/tefloader/net/obj" \
         "$ROOT/tefloader/android-java/build"
@@ -166,17 +167,14 @@ if ((BUILD_KERNEL)); then
             ;;
     esac
 
-    if ((BUILD_LOADER_ANDROID)); then
+    if ((BUILD_ANDROID_KERNEL)); then
         [[ -n "${ANDROID_NDK_HOME:-}" ]] || die "ANDROID_NDK_HOME is required for Android kernel builds"
         [[ -f "$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" ]] || \
             die "invalid ANDROID_NDK_HOME: $ANDROID_NDK_HOME"
         android_toolchain="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
         configure_and_build ci-android-arm64-release \
             -DCMAKE_TOOLCHAIN_FILE="$android_toolchain"
-        configure_and_build ci-android-arm32-release \
-            -DCMAKE_TOOLCHAIN_FILE="$android_toolchain"
         copy_required "$ROOT/build/ci-android-arm64-release/libtefkernel.android.arm64-v8a.so" "$KERNEL_STAGE/"
-        copy_required "$ROOT/build/ci-android-arm32-release/libtefkernel.android.armeabi-v7a.so" "$KERNEL_STAGE/"
     fi
 
     rm -f "$DIST/tefkernel.zip"

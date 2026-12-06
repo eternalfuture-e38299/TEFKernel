@@ -171,6 +171,25 @@ DEFINE_FUNCTION(int, terraria_npc_id_get_count)
  */
 DEFINE_FUNCTION(int, terraria_npc_manager_spawn, int runtime_id, float x, float y)
 
+/** 城镇 NPC 商店的基础价格，单位为铜币。 */
+typedef struct terraria_npc_shop_offer_t {
+    int item_id;
+    int copper;
+} terraria_npc_shop_offer_t;
+
+typedef struct terraria_npc_town_config_t {
+    const char *const *dialogue;
+    size_t dialogue_count;
+    const terraria_npc_shop_offer_t *shop;
+    size_t shop_count;
+    /* 单人世界验房后调用。空回调表示不自然入住。 */
+    bool (*can_move_in)(terraria_npc_handle_t *npc);
+} terraria_npc_town_config_t;
+
+/* NPC 须已注册；配置引用的字符串和商品表须保留到注销。 */
+DEFINE_FUNCTION(bool, terraria_npc_manager_configure_town,
+                terraria_npc_handle_t *npc, const terraria_npc_town_config_t *config)
+
 /** 在指定位置掉落一个物品（内核内部走 Item.NewItem） */
 DEFINE_FUNCTION(int, terraria_npc_manager_drop_item, int item_id, float x, float y,
                 int count)
