@@ -60,6 +60,7 @@ static patch_handle_t f_gui, f_pages, m_page_selected, m_open_pages, f_option_co
 static patch_handle_t m_mouse_world, m_inventory_open, f_position, f_width, f_height;
 #else
 static patch_handle_t m_talk, f_action_index, f_shops;
+static patch_handle_t f_head_renderer, f_outline_textures, f_outline_cache;
 #endif
 static _Thread_local const terraria_npc_town_config_t *opening_shop;
 static _Thread_local bool stocked;
@@ -195,6 +196,25 @@ static bool append_housing_head(int index) {
     patchlib_free(order);
     return added;
 }
+#else
+/* 地图描边渲染器持有旧头像数组；扩容时保留已经生成的描边纹理。 */
+static bool sync_town_head_renderer(patch_handle_t heads, size_t count) {
+    patch_handle_t renderer = read_object(f_head_renderer, PATCH_NULL);
+    if (!renderer)
+        return true; /* 渲染器稍后创建时会读取新的头像数组。 */
+
+    patch_handle_t cache = read_object(f_outline_cache, renderer);
+    patch_handle_t expanded = cache ? patchlib_array_resize(cache, count, NULL) : PATCH_NULL;
+    if (expanded) {
+        patchlib_field_set_value(f_outline_textures, renderer, &heads);
+        patchlib_field_set_value(f_outline_cache, renderer, &expanded);
+    }
+    const bool synced = expanded != PATCH_NULL;
+    patchlib_free(expanded);
+    patchlib_free(cache);
+    patchlib_free(renderer);
+    return synced;
+}
 #endif
 
 /* 房屋旗帜直接把返回值用作头像下标。每种居民使用独立槽位，
@@ -220,6 +240,9 @@ static bool town_head_prefix(patch_handle_t instance, void **args,
             bool added = expanded && patchlib_array_set(expanded, count, asset ? &asset : &fallback);
 #if defined(__ANDROID__)
             added = added && append_housing_head((int)count);
+#else
+            added = added && f_head_renderer && f_outline_textures && f_outline_cache &&
+                sync_town_head_renderer(expanded, count + 1);
 #endif
             if (added) {
                 patchlib_field_set_value(f_town_heads, PATCH_NULL, &expanded);
@@ -767,6 +790,12 @@ static void install_town_hooks(void) {
         return;
     patch_handle_t textures = keep(patchlib_type_get_type("Terraria.GameContent", "TextureAssets"));
     f_town_heads = field(textures, "NpcHead");
+#if !defined(__ANDROID__)
+    patch_handle_t renderer = keep(patchlib_type_get_type("Terraria.Graphics.Renderers", "OutlinedTextureRenderer"));
+    f_head_renderer = field(main, "TownNPCHeadRenderer");
+    f_outline_textures = field(renderer, "_matchingArray");
+    f_outline_cache = field(renderer, "_contents");
+#endif
     patch_handle_t mood = keep(patchlib_type_get_type("Terraria.GameContent", "ShopHelper"));
     f_price_adjustment = field(mood, "_currentPriceAdjustment");
     f_happiness = field(mood, "_currentHappiness");
