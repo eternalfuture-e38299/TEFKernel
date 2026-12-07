@@ -190,6 +190,11 @@ typedef struct terraria_npc_town_config_t {
 DEFINE_FUNCTION(bool, terraria_npc_manager_configure_town,
                 terraria_npc_handle_t *npc, const terraria_npc_town_config_t *config)
 
+/* 配置城镇 NPC 后、首次绘制前设置头像。回调返回由内核释放的 Asset<Texture2D> 句柄。 */
+DEFINE_FUNCTION(bool, terraria_npc_manager_configure_town_head,
+                terraria_npc_handle_t *npc,
+                patch_handle_t (*get_head)(terraria_npc_handle_t *npc))
+
 /** 在指定位置掉落一个物品（内核内部走 Item.NewItem） */
 DEFINE_FUNCTION(int, terraria_npc_manager_drop_item, int item_id, float x, float y,
                 int count)

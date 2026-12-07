@@ -274,23 +274,6 @@ static bool read_world_revision(const char *path, uint32_t *revision) {
     return ok;
 }
 
-static bool current_world_revision(patch_handle_t main, uint32_t *revision) {
-    patch_handle_t metadata_field = patchlib_type_get_field(main, "WorldFileMetadata");
-    patch_handle_t klass = patchlib_type_get_type("Terraria.IO", "FileMetadata");
-    patch_handle_t field = patchlib_is_valid(klass)
-            ? patchlib_type_get_field(klass, "Revision") : PATCH_NULL;
-    patch_handle_t metadata = PATCH_NULL;
-    if (patchlib_is_valid(metadata_field))
-        patchlib_field_get_value(metadata_field, PATCH_NULL, &metadata);
-    const bool ok = patchlib_is_valid(metadata) && patchlib_is_valid(field);
-    if (ok) patchlib_field_get_value(field, metadata, revision);
-    patchlib_free(metadata);
-    patchlib_free(field);
-    patchlib_free(klass);
-    patchlib_free(metadata_field);
-    return ok;
-}
-
 /* 读取 <world>.tef 的 TILES 段；没有表/文件损坏时得到空表。 */
 static void load_tile_table(tef_tile_table_t *table, bool include_cells) {
     memset(table, 0, sizeof *table);
@@ -389,7 +372,7 @@ static void write_tile_snapshot(tef_save_wbuf_t *seg) {
     uint32_t revision = 0;
     int width = 0, height = 0;
     tile_world_size(main, &width, &height);
-    const bool ready = current_world_revision(main, &revision);
+    const bool ready = tef_world_save_current_revision(&revision);
     patchlib_free(main);
     if (!ready || width <= 0 || height <= 0 || width > UINT16_MAX || height > UINT16_MAX)
         return;

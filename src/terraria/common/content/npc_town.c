@@ -19,6 +19,7 @@
 #include <string.h>
 
 enum {
+    TOWN_FALLBACK_HEAD = 1, /* 向导头像。 */
     TOWN_SHOP_SLOT = 99, /* 1.4.6 原版商店使用 1–25，表容量为 100。 */
     MAX_TOWN_OFFERS = 40,
     TOWN_SPAWN_SUCCESS = 1,
@@ -30,6 +31,8 @@ typedef struct {
     terraria_npc_handle_t *npc;
     terraria_npc_town_config_t config;
     size_t next_line;
+    patch_handle_t (*get_head)(terraria_npc_handle_t *npc);
+    int head_index;
     int reported_priority;
     int reported_room_result;
 } town_entry_t;
@@ -49,10 +52,11 @@ static patch_handle_t f_npc_count;
 static int candidate_limit;
 static patch_handle_t f_stock, f_price, f_shop_item, m_defaults;
 static patch_handle_t m_local_player, f_main_instance, m_open_shop, m_set_shop;
+static patch_handle_t f_price_adjustment, f_happiness, f_town_heads;
 #if defined(__ANDROID__)
+static patch_handle_t f_head_order;
 static patch_handle_t f_talk, f_layout, f_icons, f_shop_icon, m_icon_texture, m_label, m_shops;
 static patch_handle_t f_gui, f_pages, m_page_selected, m_open_pages, f_option_count;
-static patch_handle_t f_price_adjustment, f_happiness;
 static patch_handle_t m_mouse_world, m_inventory_open, f_position, f_width, f_height;
 #else
 static patch_handle_t m_talk, f_action_index, f_shops;
@@ -143,7 +147,6 @@ void npc_town_apply_defaults(terraria_npc_handle_t *npc, patch_handle_t instance
     patchlib_field_set_value(f_homeless, instance, &yes);
 }
 
-#if !defined(__ANDROID__)
 /* Player.SetTalkNPC 会先登记图鉴聊天记录，再显示台词。自定义 ID 不在原版图鉴表中。 */
 static bool town_bestiary_credit_prefix(patch_handle_t instance, void **args,
                                         const patch_method_signature_t *sig, void *result) {
@@ -171,7 +174,66 @@ static bool town_bestiary_credit_prefix(patch_handle_t instance, void **args,
     *(patch_handle_t *)result = text;
     return true;
 }
+
+#if defined(__ANDROID__)
+static bool append_housing_head(int index) {
+    patch_handle_t order = read_object(f_head_order, PATCH_NULL);
+    const size_t length = order ? patchlib_array_length(order) : 0;
+    for (size_t i = length; i > 0; --i) {
+        int existing = -1;
+        patchlib_array_at(order, i - 1, &existing);
+        if (existing == index) {
+            patchlib_free(order);
+            return true;
+        }
+    }
+    patch_handle_t expanded = order ? patchlib_array_resize(order, length + 1, NULL) : PATCH_NULL;
+    const bool added = expanded && patchlib_array_set(expanded, length, &index);
+    if (added)
+        patchlib_field_set_value(f_head_order, PATCH_NULL, &expanded);
+    patchlib_free(expanded);
+    patchlib_free(order);
+    return added;
+}
 #endif
+
+/* 房屋旗帜直接把返回值用作头像下标。每种居民使用独立槽位，
+ * 让按头像索引识别居民的界面能区分使用同一张占位图的 NPC。 */
+static bool town_head_prefix(patch_handle_t instance, void **args,
+                             const patch_method_signature_t *sig, void *result) {
+    (void)instance;
+    (void)sig;
+    if (!args || !args[0] || !result || !tefstd_vector_size(&towns))
+        return false;
+    town_entry_t *entry = find_town(terraria_npc_manager_get_npc(*(int *)args[0]));
+    if (!entry)
+        return false;
+
+    patch_handle_t heads = read_object(f_town_heads, PATCH_NULL);
+    const size_t count = heads ? patchlib_array_length(heads) : 0;
+    if (entry->head_index < 0 || (size_t)entry->head_index >= count) {
+        entry->head_index = -1;
+        patch_handle_t fallback = array_object_at(heads, TOWN_FALLBACK_HEAD);
+        if (fallback) {
+            patch_handle_t asset = entry->get_head ? entry->get_head(entry->npc) : PATCH_NULL;
+            patch_handle_t expanded = patchlib_array_resize(heads, count + 1, NULL);
+            bool added = expanded && patchlib_array_set(expanded, count, asset ? &asset : &fallback);
+#if defined(__ANDROID__)
+            added = added && append_housing_head((int)count);
+#endif
+            if (added) {
+                patchlib_field_set_value(f_town_heads, PATCH_NULL, &expanded);
+                entry->head_index = (int)count;
+            }
+            patchlib_free(expanded);
+            patchlib_free(asset);
+            patchlib_free(fallback);
+        }
+    }
+    patchlib_free(heads);
+    *(int *)result = entry->head_index >= 0 ? entry->head_index : TOWN_FALLBACK_HEAD;
+    return true;
+}
 
 static bool chat_prefix(patch_handle_t npc, void **args,
                         const patch_method_signature_t *sig, void *result) {
@@ -188,6 +250,21 @@ static bool chat_prefix(patch_handle_t npc, void **args,
     *(patch_handle_t *)result = text;
     if (count)
         entry->next_line = (entry->next_line + 1) % count;
+    return true;
+}
+
+/* 自定义城镇 NPC 没有原版性格和心情文本，使用中性价格。 */
+static bool custom_mood_prefix(patch_handle_t helper, void **args,
+                               const patch_method_signature_t *sig, void *result) {
+    (void)sig;
+    (void)result;
+    if (!args || !args[1] || !town_by_instance(*(patch_handle_t *)args[1]))
+        return false;
+    float neutral = 1.0f;
+    patch_handle_t empty = patchlib_string_create("");
+    patchlib_field_set_value(f_price_adjustment, helper, &neutral);
+    patchlib_field_set_value(f_happiness, helper, &empty);
+    patchlib_free(empty);
     return true;
 }
 
@@ -341,20 +418,6 @@ static bool shop_click_prefix(patch_handle_t dialogue, void **args,
                 TEKLOG_ERROR("城镇 NPC 商店页面打开失败");
         }
     }
-    return true;
-}
-
-/* PE 会内联 IsNotReallyTownNPC；在心情计算入口给自定义商人中性价格。 */
-static bool custom_mood_prefix(patch_handle_t helper, void **args,
-                               const patch_method_signature_t *sig, void *result) {
-    (void)sig;
-    (void)result;
-    if (!args || !args[1] || !town_by_instance(*(patch_handle_t *)args[1]))
-        return false;
-    float neutral = 1.0f;
-    patch_handle_t empty = patchlib_string_create("");
-    patchlib_field_set_value(f_price_adjustment, helper, &neutral);
-    patchlib_field_set_value(f_happiness, helper, &empty);
     return true;
 }
 
@@ -702,11 +765,16 @@ static void install_town_hooks(void) {
     f_homeless = field(npc, "homeless");
     if (!f_type || !f_active || !f_town || !f_friendly || !f_homeless)
         return;
-    chat_ready = hook(method(npc, "GetChat", 0), chat_prefix, NULL);
-#if !defined(__ANDROID__)
-    chat_ready = chat_ready &&
-        hook(method(npc, "GetBestiaryCreditId", 0), town_bestiary_credit_prefix, NULL);
-#endif
+    patch_handle_t textures = keep(patchlib_type_get_type("Terraria.GameContent", "TextureAssets"));
+    f_town_heads = field(textures, "NpcHead");
+    patch_handle_t mood = keep(patchlib_type_get_type("Terraria.GameContent", "ShopHelper"));
+    f_price_adjustment = field(mood, "_currentPriceAdjustment");
+    f_happiness = field(mood, "_currentHappiness");
+    chat_ready = f_town_heads && f_price_adjustment && f_happiness &&
+        hook(method(npc, "TypeToDefaultHeadIndex", 1), town_head_prefix, NULL) &&
+        hook(method(npc, "GetChat", 0), chat_prefix, NULL) &&
+        hook(method(npc, "GetBestiaryCreditId", 0), town_bestiary_credit_prefix, NULL) &&
+        hook(method(mood, "ProcessMood", 2), custom_mood_prefix, NULL);
     f_npcs = field(main, "npc");
     f_net_mode = field(main, "netMode");
     f_category = field(npc, "housingCategory");
@@ -765,6 +833,9 @@ static void install_town_hooks(void) {
         f_price && f_shop_item && m_defaults && f_stock &&
         hook(method(storage, "SetupShop", 1), NULL, stock_postfix);
 #if defined(__ANDROID__)
+    patch_handle_t head_ids = keep(patchlib_type_get_type("Terraria.ID", "NPCHeadID"));
+    patch_handle_t head_sets = head_ids ? keep(patchlib_type_get_inner_type(head_ids, "Sets")) : PATCH_NULL;
+    f_head_order = field(head_sets, "HeadListOrder");
     f_talk = field(player, "talkNPC");
     patch_handle_t dialogue = keep(patchlib_type_get_type("", "GUINPCDialogue"));
     f_option_count = field(dialogue, "NumberOfOptions");
@@ -796,16 +867,11 @@ static void install_town_hooks(void) {
     f_position = field(entity, "position");
     f_width = field(entity, "width");
     f_height = field(entity, "height");
-    chat_ready = chat_ready && f_npcs && m_local_player && m_mouse_world &&
+    chat_ready = chat_ready && f_head_order && f_npcs && m_local_player && m_mouse_world &&
         m_inventory_open && f_position && f_width && f_height &&
         hook(method(quick, "GetMouseNPC", 1), NULL, target_postfix);
 
-    patch_handle_t mood = keep(patchlib_type_get_type("Terraria.GameContent", "ShopHelper"));
-    f_price_adjustment = field(mood, "_currentPriceAdjustment");
-    f_happiness = field(mood, "_currentHappiness");
-    if (!f_price_adjustment || !f_happiness ||
-        !hook(method(mood, "ProcessMood", 2), custom_mood_prefix, NULL) ||
-        !hook(method(mood, "GetNearbyResidentNPCs", 3), NULL, nearby_mood_postfix)) {
+    if (!hook(method(mood, "GetNearbyResidentNPCs", 3), NULL, nearby_mood_postfix)) {
         shop_ready = false;
         arrival_ready = false;
         chat_ready = false;
@@ -892,10 +958,20 @@ bool terraria_npc_manager_configure_town(terraria_npc_handle_t *npc,
             offer->copper <= 0 || offer->copper > 100000000)
             return false;
     }
-    const town_entry_t entry = {.npc = npc, .config = *config,
+    const town_entry_t entry = {.npc = npc, .config = *config, .head_index = -1,
                                 .reported_priority = -1, .reported_room_result = -1};
     if (!tefstd_vector_push_back(&towns, &entry))
         return false;
     npc->spawn_weight = 0;
+    return true;
+}
+
+
+bool terraria_npc_manager_configure_town_head(
+        terraria_npc_handle_t *npc, patch_handle_t (*get_head)(terraria_npc_handle_t *npc)) {
+    town_entry_t *entry = find_town(npc);
+    if (!entry || !get_head || entry->head_index >= 0)
+        return false;
+    entry->get_head = get_head;
     return true;
 }

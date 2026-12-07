@@ -1206,6 +1206,7 @@ void tpf_init_libtefkernel() {
     TPF_KERNEL_SYMBOL(terraria_npc_id_get_count);
     TPF_KERNEL_SYMBOL(terraria_npc_manager_spawn);
     TPF_KERNEL_SYMBOL(terraria_npc_manager_configure_town);
+    TPF_KERNEL_SYMBOL(terraria_npc_manager_configure_town_head);
     TPF_KERNEL_SYMBOL(terraria_npc_manager_drop_item);
 
     // buff_manager

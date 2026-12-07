@@ -23,6 +23,9 @@
 #ifndef TEFKERNEL_TEF_WORLD_SAVE_H
 #define TEFKERNEL_TEF_WORLD_SAVE_H
 
+#include <stdbool.h>
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -36,6 +39,7 @@ void tef_world_save_init(void);
  * 调用方负责 free()；未加载世界或取不到路径时返回 NULL。
  */
 char *tef_world_save_base_path(void);
+bool tef_world_save_current_revision(uint32_t *revision);
 
 #ifdef __cplusplus
 }
