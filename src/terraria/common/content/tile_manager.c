@@ -318,7 +318,10 @@ static void pe_lists_resize(int total) {
         const int limit = total_defs > 0 && total_defs < 200000
                                   ? total_defs
                                   : 200000;
-        for (int def = 0; def < limit; ++def) {
+        /* Allocate 给定义 0 预置了引用计数，但它只是未初始化格子的哨兵。
+         * 原版不把它挂入哈希桶。否则读档时普通空气会复用 0，
+         * 两套手机版光照引擎导出地图时都会跳过这些格子。 */
+        for (int def = 1; def < limit; ++def) {
             if (refs[def] <= 0)
                 continue; /* 空闲定义：它的 next/prev 属于空闲链，不能动 */
 
