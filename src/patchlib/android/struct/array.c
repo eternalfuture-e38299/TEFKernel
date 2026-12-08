@@ -43,6 +43,11 @@ typedef struct il2cpp_array_t {
     // T *m_values;
 } il2cpp_array_t;
 
+typedef struct il2cpp_array_bound_t {
+    uint32_t length;
+    int32_t lower_bound;
+} il2cpp_array_bound_t;
+
 
 // 获取数组数据起始位置
 #define ARRAY_DATA_START(array) ((char*)(array) + sizeof(il2cpp_array_t))
@@ -356,4 +361,79 @@ patch_handle_t patchlib_array_resize(patch_handle_t src, const size_t nsize, voi
                 osize, nsize, element_size);
 
     return narray;
+}
+
+/* Android IL2CPP 的数组元数据布局随 Unity 版本变化。
+ * 当前实现仅适用于二维数组，三维及以上数组不适用。 */
+patch_handle_t patchlib_array_resize_dimension(patch_handle_t src,
+                                                const size_t dimension,
+                                                const size_t nsize,
+                                                void* dvalue) {
+    if (!src || nsize == 0)
+        return NULL;
+
+    il2cpp_array_t *old_array = (il2cpp_array_t *)src;
+    if (!old_array->m_bounds || dimension > 1)
+        return NULL;
+
+    il2cpp_array_bound_t *old_bounds =
+            (il2cpp_array_bound_t *)old_array->m_bounds;
+    const size_t old_rows = old_bounds[0].length;
+    const size_t columns = old_bounds[1].length;
+    if (dimension == 0 && nsize <= old_rows)
+        return src;
+    if (dimension == 1 && nsize <= columns)
+        return src;
+
+    const size_t new_rows = dimension == 0 ? nsize : old_rows;
+    const size_t new_columns = dimension == 1 ? nsize : columns;
+    if (new_rows > SIZE_MAX / new_columns)
+        return NULL;
+
+    patch_handle_t result = il2cpp_array_new_specific(
+            old_array->m_class, new_rows * new_columns);
+    if (!result)
+        return NULL;
+
+    il2cpp_array_t *new_array = (il2cpp_array_t *)result;
+    if (!new_array->m_bounds) {
+        TEKLOG_ERROR("resize multidimensional array: missing bounds");
+        return NULL;
+    }
+    il2cpp_array_bound_t *new_bounds =
+            (il2cpp_array_bound_t *)new_array->m_bounds;
+    new_bounds[0].length = (uint32_t)new_rows;
+    new_bounds[1].length = (uint32_t)new_columns;
+    new_bounds[0].lower_bound = old_bounds[0].lower_bound;
+    new_bounds[1].lower_bound = old_bounds[1].lower_bound;
+    new_array->m_length = (uint32_t)(new_rows * new_columns);
+
+    const size_t element_size = get_array_element_size(src);
+    if (element_size == 0)
+        return result;
+    if (dimension == 0) {
+        const size_t old_bytes = old_rows * columns * element_size;
+        memcpy(ARRAY_DATA_START(result), ARRAY_DATA_START(src), old_bytes);
+        if (dvalue) {
+            const size_t first = old_rows * new_columns;
+            const size_t count = (new_rows - old_rows) * new_columns;
+            for (size_t i = 0; i < count; ++i)
+                memcpy(ARRAY_DATA_START(result) +
+                           (first + i) * element_size,
+                       dvalue, element_size);
+        }
+    } else {
+        for (size_t row = 0; row < old_rows; ++row) {
+            memcpy(ARRAY_DATA_START(result) + row * new_columns * element_size,
+                   ARRAY_DATA_START(src) + row * columns * element_size,
+                   columns * element_size);
+            if (dvalue) {
+                for (size_t col = columns; col < new_columns; ++col)
+                    memcpy(ARRAY_DATA_START(result) +
+                               (row * new_columns + col) * element_size,
+                           dvalue, element_size);
+            }
+        }
+    }
+    return result;
 }

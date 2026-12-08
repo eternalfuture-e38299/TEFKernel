@@ -560,6 +560,8 @@ DEFINE_IL2CPP_API(uint32_t, il2cpp_array_length, void* array)
  * @return 新数组句柄，失败返回 NULL
  */
 DEFINE_IL2CPP_API(void*, il2cpp_array_resize, void* array, int new_size, void* dvalue)
+DEFINE_IL2CPP_API(void*, il2cpp_array_resize_dimension,
+                 void* array, int dimension, int new_size, void* dvalue)
 #endif
 
 #if defined(__ANDROID__)

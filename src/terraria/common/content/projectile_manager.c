@@ -111,8 +111,10 @@ static patch_handle_t f_hostile = PATCH_NULL;       // Projectile.hostile (bool)
 
 /* Projectile.perIDStaticNPCImmunity 是按 type 索引的二维表，见
  * clamp_static_immunity_identity()。 */
-static patch_handle_t f_uses_id_static = PATCH_NULL;      // usesIDStaticNPCImmunity (bool)
-static patch_handle_t f_immunity_identity = PATCH_NULL;   // immunityIdentity (int)
+static patch_handle_t f_per_id_static_immunity = PATCH_NULL;
+static patch_handle_t f_uses_id_static = PATCH_NULL;
+static patch_handle_t f_immunity_identity = PATCH_NULL;
+static bool g_immunity_array_expanded = false;
 
 static void ensure_player_owned_counts(const int new_size) {
     if (!patchlib_is_valid(f_main_players) || !patchlib_is_valid(f_owned_counts))
@@ -452,6 +454,25 @@ void terraria_projectile_manager_resize() {
     if (base <= 0)
         return;
     const int new_size = base + (int) custom;
+
+    /* perIDStaticNPCImmunity 是二维 uint[Count, MaxNPCs]，扩第一维。
+     * 三维及以上数组不适用 patchlib_array_resize_dimension。 */
+    if (patchlib_is_valid(f_per_id_static_immunity)) {
+        patch_handle_t immunity = PATCH_NULL;
+        patchlib_field_get_value(f_per_id_static_immunity, NULL, &immunity);
+        if (patchlib_is_valid(immunity)) {
+            patch_handle_t expanded = patchlib_array_resize_dimension(
+                    immunity, 0, (size_t)new_size, NULL);
+            if (patchlib_is_valid(expanded)) {
+                patchlib_field_set_value(f_per_id_static_immunity, NULL, &expanded);
+                g_immunity_array_expanded = true;
+                TEKLOG_INFO("projectile resize: perIDStaticNPCImmunity 第一维 -> %d",
+                            new_size);
+            }
+        }
+        /* 多维数组句柄由运行时持有；此处不释放，避免旧版 GCHandle
+         * 在静态字段替换后被重复回收。 */
+    }
 
     /* 1) TextureAssets.Projectile[]
      *    引用数组不做众数填充：array_at 取到的是借用句柄（每个元素一个新
@@ -848,9 +869,7 @@ static void ensure_projectile_ai_arrays(patch_handle_t inst) {
  * 第一维按弹幕 type 索引（Projectile.SetDefaults 里 immunityIdentity = type，
  * Damage_PVE / Damage_PVE_Inner 用 immunityIdentity 取行）。
  *
- * patchlib_array_resize 只能扩一维数组：桌面端的 il2cpp_array_resize 对多维数组
- * 只会加长**最后一维**（tefloader/net/Il2CppApi/Array.cs 的 Rank > 1 分支），
- * Android 端也没有「按维度扩容」的入口，所以这张表没法像其它表一样补齐。
+ * 扩容失败时保留 0 号行兜底，兼容旧版 tefloader。
  *
  * 如果扩展打开了 usesIDStaticNPCImmunity，自定义 type 一命中就会用越界下标取行
  * → IndexOutOfRangeException（伤害结算中断）。这里做退化处理：把自定义 type 的
@@ -858,34 +877,23 @@ static void ensure_projectile_ai_arrays(patch_handle_t inst) {
  * 所以不会污染原版弹幕；同一自定义 type 的多个实例仍然共享静态免疫（与原语义
  * 一致），代价只是不同自定义 type 之间不再分组。
  *
- * TODO: patchlib 支持二维数组第一维扩容后删掉本函数，改为真正扩容。
  */
 static void clamp_static_immunity_identity(patch_handle_t inst) {
     if (!inst || !patchlib_is_valid(f_immunity_identity) ||
         !patchlib_is_valid(f_uses_id_static))
         return;
-
-    /* 绝大多数弹幕没开这个标记，先读它，避免每次 Damage 都多读几个字段 */
+    if (g_immunity_array_expanded)
+        return;
     bool uses_static = false;
     patchlib_field_get_value(f_uses_id_static, inst, &uses_static);
     if (!uses_static)
         return;
-
     int identity = 0;
     patchlib_field_get_value(f_immunity_identity, inst, &identity);
     const int base = terraria_projectile_id_get_count();
-    /* 原版弹幕（identity == type < base）或扩展显式指定了原版分组：不动 */
-    if (base <= 0 || (identity >= 0 && identity < base))
-        return;
-
-    static bool logged = false;
-    const int fallback = 0;
-    patchlib_field_set_value(f_immunity_identity, inst, (void *) &fallback);
-    if (!logged) {
-        logged = true;
-        TEKLOG_DEBUG("projectile: perIDStaticNPCImmunity 无法扩二维，"
-                     "immunityIdentity %d -> 0（自定义弹幕共享 0 号行）",
-                     identity);
+    if (base > 0 && identity >= base) {
+        const int fallback = 0;
+        patchlib_field_set_value(f_immunity_identity, inst, (void *)&fallback);
     }
 }
 
@@ -1327,8 +1335,8 @@ void terraria_projectile_manager_init() {
     f_ai_style = patchlib_type_get_field(projectile_class, "aiStyle");
     f_hostile = patchlib_type_get_field(projectile_class, "hostile");
 
-    /* perIDStaticNPCImmunity 的兜底（二维表无法扩容，见
-     * clamp_static_immunity_identity） */
+    f_per_id_static_immunity =
+            patchlib_type_get_field(projectile_class, "perIDStaticNPCImmunity");
     f_uses_id_static =
             patchlib_type_get_field(projectile_class, "usesIDStaticNPCImmunity");
     f_immunity_identity =

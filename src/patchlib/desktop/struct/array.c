@@ -139,3 +139,13 @@ bool patchlib_array_copy(patch_handle_t dest, patch_handle_t src, const size_t c
 patch_handle_t patchlib_array_resize(patch_handle_t src, const size_t nsize, void* dvalue) {
     return il2cpp_array_resize(src, (int)nsize, dvalue);
 }
+
+patch_handle_t patchlib_array_resize_dimension(patch_handle_t src,
+                                                const size_t dimension,
+                                                const size_t nsize,
+                                                void* dvalue) {
+    /* 三维及以上数组目前没有专门的测试覆盖。 */
+    if (!il2cpp_array_resize_dimension)
+        return NULL;
+    return il2cpp_array_resize_dimension(src, (int)dimension, (int)nsize, dvalue);
+}
