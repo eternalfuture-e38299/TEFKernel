@@ -61,6 +61,9 @@ static patch_handle_t m_mouse_world, m_inventory_open, f_position, f_width, f_he
 #else
 static patch_handle_t m_talk, f_action_index, f_shops;
 static patch_handle_t f_head_renderer, f_outline_textures, f_outline_cache;
+/* PC 房屋查询 UI 的头像相关表（见 extend_housing_head_sets） */
+static patch_handle_t f_head_id_count, f_cannot_draw_housing, f_housing_head_order;
+static patch_handle_t f_holds_head_index;
 #endif
 static _Thread_local const terraria_npc_town_config_t *opening_shop;
 static _Thread_local bool stocked;
@@ -215,6 +218,78 @@ static bool sync_town_head_renderer(patch_handle_t heads, size_t count) {
     patchlib_free(renderer);
     return synced;
 }
+
+/* PC 房屋查询 UI（Main.DrawNPCHousesInUI）：
+ *   · 以 headIndexSafe <= NPCHeadID.Count 为闸门；
+ *   · 再索引 CannotBeDrawnInHousingUI 与 Main._npcIndexWhoHoldsHeadIndex
+ *     （长度均为 Count = 81）；
+ *   · 只遍历 HeadListOrder 里列出的下标。
+ * 自定义头像追加在 81 号（== Count）时闸门放行、两张表越界 → 异常被
+ * Main 的 ignoreErrors 吞掉 → 整个房屋菜单不画。追加头像时把这些
+ * 一起补齐（tML 对 Mod 头像同样抬高 NPCHeadID.Count）。 */
+static bool extend_housing_head_sets(int index) {
+    const int need = index + 1;
+
+    /* CannotBeDrawnInHousingUI：新槽 false（允许绘制） */
+    if (patchlib_is_valid(f_cannot_draw_housing)) {
+        patch_handle_t arr = read_object(f_cannot_draw_housing, PATCH_NULL);
+        if (arr && (size_t) need > patchlib_array_length(arr)) {
+            patch_handle_t bigger = patchlib_array_resize(arr, (size_t) need, NULL);
+            if (bigger)
+                patchlib_field_set_value(f_cannot_draw_housing, PATCH_NULL, &bigger);
+            patchlib_free(bigger);
+        }
+        patchlib_free(arr);
+    }
+
+    /* HeadListOrder：把新头像下标加进绘制顺序（幂等） */
+    if (patchlib_is_valid(f_housing_head_order)) {
+        patch_handle_t order = read_object(f_housing_head_order, PATCH_NULL);
+        const size_t length = order ? patchlib_array_length(order) : 0;
+        bool found = false;
+        for (size_t i = length; i > 0; --i) {
+            int existing = -1;
+            if (patchlib_array_at(order, i - 1, &existing) && existing == index) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            patch_handle_t expanded =
+                    order ? patchlib_array_resize(order, length + 1, NULL) : PATCH_NULL;
+            if (expanded && patchlib_array_set(expanded, length, &index))
+                patchlib_field_set_value(f_housing_head_order, PATCH_NULL, &expanded);
+            patchlib_free(expanded);
+        }
+        patchlib_free(order);
+    }
+
+    /* NPCHeadID.Count 抬到 need，闸门才会放行新下标 */
+    if (patchlib_is_valid(f_head_id_count)) {
+        int count = 0;
+        patchlib_field_get_value(f_head_id_count, PATCH_NULL, &count);
+        if (count < need) {
+            patchlib_field_set_value(f_head_id_count, PATCH_NULL, &need);
+        }
+    }
+
+    /* Main._npcIndexWhoHoldsHeadIndex（实例字段）扩到 need */
+    if (patchlib_is_valid(f_holds_head_index)) {
+        patch_handle_t main_inst = read_object(f_main_instance, PATCH_NULL);
+        if (main_inst) {
+            patch_handle_t arr = read_object(f_holds_head_index, main_inst);
+            if (arr && (size_t) need > patchlib_array_length(arr)) {
+                patch_handle_t bigger = patchlib_array_resize(arr, (size_t) need, NULL);
+                if (bigger)
+                    patchlib_field_set_value(f_holds_head_index, main_inst, &bigger);
+                patchlib_free(bigger);
+            }
+            patchlib_free(arr);
+            patchlib_free(main_inst);
+        }
+    }
+    return true;
+}
 #endif
 
 /* 房屋旗帜直接把返回值用作头像下标。每种居民使用独立槽位，
@@ -242,7 +317,8 @@ static bool town_head_prefix(patch_handle_t instance, void **args,
             added = added && append_housing_head((int)count);
 #else
             added = added && f_head_renderer && f_outline_textures && f_outline_cache &&
-                sync_town_head_renderer(expanded, count + 1);
+                sync_town_head_renderer(expanded, count + 1) &&
+                extend_housing_head_sets((int)count);
 #endif
             if (added) {
                 patchlib_field_set_value(f_town_heads, PATCH_NULL, &expanded);
@@ -795,6 +871,14 @@ static void install_town_hooks(void) {
     f_head_renderer = field(main, "TownNPCHeadRenderer");
     f_outline_textures = field(renderer, "_matchingArray");
     f_outline_cache = field(renderer, "_contents");
+    /* PC 房屋查询 UI 的头像相关表（见 extend_housing_head_sets） */
+    patch_handle_t head_ids = keep(patchlib_type_get_type("Terraria.ID", "NPCHeadID"));
+    f_head_id_count = field(head_ids, "Count");
+    patch_handle_t head_sets = head_ids
+            ? keep(patchlib_type_get_inner_type(head_ids, "Sets")) : PATCH_NULL;
+    f_cannot_draw_housing = field(head_sets, "CannotBeDrawnInHousingUI");
+    f_housing_head_order = field(head_sets, "HeadListOrder");
+    f_holds_head_index = field(main, "_npcIndexWhoHoldsHeadIndex");
 #endif
     patch_handle_t mood = keep(patchlib_type_get_type("Terraria.GameContent", "ShopHelper"));
     f_price_adjustment = field(mood, "_currentPriceAdjustment");

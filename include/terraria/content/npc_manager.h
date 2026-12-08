@@ -137,6 +137,9 @@ typedef struct terraria_npc_handle_t {
     int runtime_id;                    /*<< 由内核分配 */
     int frames;                        /*<< 竖向帧数（Main.npcFrameCount[type]），0 = 1 */
     bool ai_after_vanilla;             /*<< true = 原版 AI 先跑，再调用 ai */
+    bool auto_facing;                  /*<< true = 内核在 FindFrame 后自动把
+                                        *   spriteDirection 同步为 direction；
+                                        *   aiStyle == 7 的城镇 NPC 恒自动处理 */
     terraria_npc_ops_t npc_ops;
     float spawn_weight;                  /*<< 自然生成权重；<= 0 禁止自然生成 */
     uint32_t spawn_time;                 /*<< TEF_NPC_SPAWN_DAY / NIGHT，0 = 不限 */

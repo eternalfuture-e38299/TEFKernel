@@ -23,6 +23,7 @@
 #include "terraria/language_manager.h"
 #include "terraria/texture2d.h"
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,6 +45,17 @@ static patch_handle_t f_def_defense = PATCH_NULL;
 static patch_handle_t f_set_frame_size = PATCH_NULL;
 static patch_handle_t f_ai_style = PATCH_NULL;
 static patch_handle_t f_no_smoothing_by_type = PATCH_NULL;
+
+/* 城镇 NPC 的朝向/走帧（原版 NPC.FindFrame 的 switch 不含自定义 type，
+ * 见 find_frame_postfix 的注释）。 */
+static patch_handle_t f_direction = PATCH_NULL;        /* Entity.direction */
+static patch_handle_t f_sprite_direction = PATCH_NULL;  /* NPC.spriteDirection */
+static patch_handle_t f_npc_velocity = PATCH_NULL;      /* Entity.velocity */
+static patch_handle_t f_frame = PATCH_NULL;             /* NPC.frame (Rectangle) */
+static patch_handle_t f_frame_counter = PATCH_NULL;    /* NPC.frameCounter (double) */
+static patch_handle_t f_extra_frames_count = PATCH_NULL; /* NPCID.Sets.ExtraFramesCount */
+static patch_hook_id_t h_find_frame = PATCH_HOOK_INVALID_ID;
+static bool g_frame_fields_resolved = false;
 
 /* NPC.type 字段偏移（dump.cs 确认实际偏移为 0x164），初始化时尝试通过 IL2CPP API 动态获取 */
 static int g_npc_type_offset = 0x164;
@@ -1408,6 +1420,144 @@ static void ai_postfix(patch_handle_t this, void **args, void *result,
     invoke_custom_ai(h, this);
 }
 
+/**
+ * 原版 NPC.FindFrame 的城镇 NPC 分支是一张硬编码 switch（case 140..684
+ * 等原版 type），自定义 type 匹配不到任何 case：
+ *   · spriteDirection 停在初始 -1（贴图默认朝左）→ 永远朝左、反方向行走；
+ *   · frameCounter / frame 不推进 → 移动时原地滑步。
+ * 这里在 FindFrame 之后按原版“通用城镇 NPC”（向导/商人一类标准帧表）
+ * 的分支补齐（NPC.cs FindFrame 落地分支）：
+ *   · 落地时 spriteDirection 跟随 direction；
+ *   · 静止用 0 号帧；
+ *   · 移动从 2 号帧起按速度推进，循环到 npcFrameCount - ExtraFramesCount。
+ * 攻击/坐姿/聊天等特殊状态暂未实现，走待机帧（TODO）。
+ */
+static void find_frame_postfix(patch_handle_t this, void **args, void *result,
+                               const patch_method_signature_t *sig_info) {
+    (void) args;
+    (void) result;
+    (void) sig_info;
+    if (!this)
+        return;
+    terraria_npc_handle_t *h = custom_from_instance(this);
+    if (!h)
+        return;
+
+    if (!g_frame_fields_resolved) {
+        g_frame_fields_resolved = true;
+        f_direction = patchlib_type_get_field(npc_class, "direction");
+        f_sprite_direction = patchlib_type_get_field(npc_class, "spriteDirection");
+        f_npc_velocity = patchlib_type_get_field(npc_class, "velocity");
+        f_frame = patchlib_type_get_field(npc_class, "frame");
+        f_frame_counter = patchlib_type_get_field(npc_class, "frameCounter");
+        patch_handle_t pid = patchlib_type_get_type("Terraria.ID", "NPCID");
+        if (patchlib_is_valid(pid)) {
+            patch_handle_t sets = patchlib_type_get_inner_type(pid, "Sets");
+            if (patchlib_is_valid(sets)) {
+                f_extra_frames_count =
+                        patchlib_type_get_field(sets, "ExtraFramesCount");
+                patchlib_free(sets);
+            }
+            patchlib_free(pid);
+        }
+        if (!patchlib_is_valid(f_direction) ||
+            !patchlib_is_valid(f_sprite_direction) ||
+            !patchlib_is_valid(f_npc_velocity) ||
+            !patchlib_is_valid(f_frame) || !patchlib_is_valid(f_frame_counter)) {
+            TEKLOG_WARN("npc: FindFrame 兜底字段缺失，自定义城镇 NPC "
+                        "朝向/走帧不可用");
+            return;
+        }
+    }
+
+    /* 只处理城镇 AI（aiStyle == 7）的自定义 NPC；其余类型若注册了
+     * auto_facing，则只做朝向翻转（帧动画仍由 Mod 自己负责）。 */
+    int ai_style = 0;
+    if (!patchlib_is_valid(f_ai_style)) return;
+    patchlib_field_get_value(f_ai_style, this, &ai_style);
+    if (ai_style != 7) {
+        if (!h->auto_facing)
+            return;
+        int direction = 0;
+        patchlib_field_get_value(f_direction, this, &direction);
+        if (direction == 1 || direction == -1) {
+            int sprite_dir = direction;
+            patchlib_field_set_value(f_sprite_direction, this, &sprite_dir);
+        }
+        return;
+    }
+
+    /* 空中：原版分支同样不改帧/朝向 */
+    float v[2] = {0.0f, 0.0f};
+    patchlib_field_get_value(f_npc_velocity, this, v);
+    if (v[1] != 0.0f)
+        return;
+
+    /* 朝向翻转：direction ±1 → spriteDirection ±1 */
+    int direction = 0;
+    patchlib_field_get_value(f_direction, this, &direction);
+    if (direction == 1 || direction == -1) {
+        int sprite_dir = direction;
+        patchlib_field_set_value(f_sprite_direction, this, &sprite_dir);
+    }
+
+    /* Rectangle frame：X,Y,Width,Height；Height 即单帧高度 */
+    int frame[4] = {0, 0, 0, 0};
+    patchlib_field_get_value(f_frame, this, frame);
+    const int frame_h = frame[3];
+    if (frame_h <= 0)
+        return;
+
+    double counter = 0.0;
+    patchlib_field_get_value(f_frame_counter, this, &counter);
+
+    const int type = get_npc_type(this);
+    int total = 0;
+    if (patchlib_is_valid(f_npc_frame_count) && type >= 0) {
+        patch_handle_t frames = PATCH_NULL;
+        patchlib_field_get_value(f_npc_frame_count, NULL, &frames);
+        if (patchlib_is_valid(frames) &&
+            (size_t) type < patchlib_array_length(frames))
+            patchlib_array_at(frames, (size_t) type, &total);
+        if (patchlib_is_valid(frames))
+            patchlib_free(frames);
+    }
+    if (total <= 0)
+        return;
+
+    if (v[0] == 0.0f) {
+        /* 待机：0 号帧 */
+        frame[1] = 0;
+        counter = 0.0;
+    } else {
+        /* 走路节奏照抄原版通用分支：counter += |vx| * 2 + 1，满 6 进一帧，
+         * 从 2 号帧循环到 npcFrameCount - ExtraFramesCount。 */
+        counter += (double) (fabsf(v[0]) * 2.0f) + 1.0;
+        const int walk_start = frame_h * 2;
+        if (frame[1] < walk_start)
+            frame[1] = walk_start;
+        if (counter > 6.0) {
+            frame[1] += frame_h;
+            counter = 0.0;
+        }
+        int extra = 0;
+        if (patchlib_is_valid(f_extra_frames_count)) {
+            patch_handle_t extras = PATCH_NULL;
+            patchlib_field_get_value(f_extra_frames_count, NULL, &extras);
+            if (patchlib_is_valid(extras) &&
+                (size_t) type < patchlib_array_length(extras))
+                patchlib_array_at(extras, (size_t) type, &extra);
+            if (patchlib_is_valid(extras))
+                patchlib_free(extras);
+        }
+        if (frame[1] / frame_h >= total - extra)
+            frame[1] = walk_start;
+    }
+
+    patchlib_field_set_value(f_frame, this, frame);
+    patchlib_field_set_value(f_frame_counter, this, &counter);
+}
+
 /* ------------------------------------------------------------------ */
 /* 生成                                                                */
 /* ------------------------------------------------------------------ */
@@ -1990,6 +2140,18 @@ void terraria_npc_manager_init(void) {
 #endif
     }
 
+    /* 城镇 NPC 朝向/走帧兜底（见 find_frame_postfix） */
+    patch_handle_t find_frame = patchlib_type_get_method_by_param_count(
+            npc_class, "FindFrame", 0);
+    if (patchlib_is_valid(find_frame)) {
+        h_find_frame = patchlib_install_prepost_hook(find_frame, NULL,
+                                                    find_frame_postfix);
+        TEKLOG_INFO("npc: hooked NPC.FindFrame (%d)", (int) h_find_frame);
+    } else {
+        TEKLOG_ERROR("npc: NPC.FindFrame not found");
+    }
+    patchlib_free(find_frame);
+
 #if defined(__ANDROID__)
     {
         patch_handle_t lang_cls = patchlib_type_get_type("Terraria", "Lang");
@@ -2044,6 +2206,10 @@ void terraria_npc_manager_destroy(void) {
     if (h_player_update != PATCH_HOOK_INVALID_ID) {
         patchlib_uninstall_hook(h_player_update);
         h_player_update = PATCH_HOOK_INVALID_ID;
+    }
+    if (h_find_frame != PATCH_HOOK_INVALID_ID) {
+        patchlib_uninstall_hook(h_find_frame);
+        h_find_frame = PATCH_HOOK_INVALID_ID;
     }
 #if defined(__ANDROID__)
     if (g_orig_npc_ai) {
