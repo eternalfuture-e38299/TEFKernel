@@ -5,11 +5,11 @@
 #include "patchlib/field.h"
 #include "patchlib/method.h"
 #include "patchlib/struct/array.h"
+#include "patchlib/struct/list.h"
 #include "patchlib/struct/string.h"
+#include "patchlib/il2cpp_api.h"
 #if defined(__ANDROID__)
 #include "internal/terraria/android/content/tile_pe_patch.h"
-#include "patchlib/il2cpp_api.h"
-#include "patchlib/struct/list.h"
 #endif
 
 #include <math.h>
@@ -453,6 +453,34 @@ static bool open_custom_shop(const town_entry_t *entry) {
     return true;
 }
 
+/* 邻居表：原版 ProcessMood 用 bool[NPCID.Count] 收集附近居民，
+ * 自定义居民（type >= NPCID.Count）在里面必然越界 → 任何原版居民附近
+ * 有自定义居民时，SetTalkNPC 的 GetShoppingSettings 抛异常、对话打不开。
+ * 双端都在 GetNearbyResidentNPCs 返回后移除超出类型域的条目。 */
+static void nearby_mood_postfix(patch_handle_t helper, void **args, void *result,
+                                const patch_method_signature_t *sig) {
+    (void)helper;
+    (void)sig;
+    if (!result || !tefstd_vector_size(&towns))
+        return;
+    patch_handle_t list = *(patch_handle_t *)result;
+    if (!list)
+        return;
+    patch_handle_t array = patchlib_list_get_array(list);
+    patch_handle_t count_field = patchlib_type_get_field(il2cpp_object_get_class(list), "_size");
+    if (!array || !count_field)
+        return;
+    int length = read_int(count_field, list);
+    const int vanilla_count = terraria_npc_id_get_count();
+    int *within_house = args && args[1] ? *(int **)args[1] : NULL;
+    for (int i = length; i-- > 0;) {
+        patch_handle_t npc = array_object_at(array, i);
+        if (npc && npc_type(npc) >= vanilla_count && patchlib_list_remove_at(list, (size_t)i) &&
+            within_house && *within_house > 0)
+            --*within_house;
+    }
+}
+
 #if defined(__ANDROID__)
 static void shop_button_postfix(patch_handle_t dialogue, void **args, void *result,
                                 const patch_method_signature_t *sig) {
@@ -518,31 +546,6 @@ static bool shop_click_prefix(patch_handle_t dialogue, void **args,
         }
     }
     return true;
-}
-
-/* 邻居表在 PE 按原版 NPCID.Count 分配，先移除超出类型域的条目。 */
-static void nearby_mood_postfix(patch_handle_t helper, void **args, void *result,
-                                const patch_method_signature_t *sig) {
-    (void)helper;
-    (void)sig;
-    if (!result || !tefstd_vector_size(&towns))
-        return;
-    patch_handle_t list = *(patch_handle_t *)result;
-    if (!list)
-        return;
-    patch_handle_t array = patchlib_list_get_array(list);
-    patch_handle_t count_field = patchlib_type_get_field(il2cpp_object_get_class(list), "_size");
-    if (!array || !count_field)
-        return;
-    int length = read_int(count_field, list);
-    const int vanilla_count = terraria_npc_id_get_count();
-    int *within_house = args && args[1] ? *(int **)args[1] : NULL;
-    for (int i = length; i-- > 0;) {
-        patch_handle_t npc = array_object_at(array, i);
-        if (npc && npc_type(npc) >= vanilla_count && patchlib_list_remove_at(list, (size_t)i) &&
-            within_house && *within_house > 0)
-            --*within_house;
-    }
 }
 
 static void target_postfix(patch_handle_t self, void **args, void *result,
@@ -818,6 +821,22 @@ void npc_town_resize_candidates(int vanilla_count, int total) {
     candidate_limit = total;
 }
 
+/* 原版攻击入口（AI_007）按 NPCID.Sets 四张表决定城镇 NPC 是否主动
+ * 攻击：AttackType==3（近战）、AttackAverageChance>0（触发密度）、
+ * AttackTime（挥击时长）、AttackFrameCount（攻击帧数）。自定义 type
+ * 的槽位默认空值（不攻击），配置了 town.attack 的居民在扩容后写入。 */
+
+bool npc_town_attack_stats(terraria_npc_handle_t *npc,
+                            terraria_npc_town_attack_t *out) {
+    if (!npc || !out)
+        return false;
+    town_entry_t *entry = find_town(npc);
+    if (!entry || !entry->config.has_attack || entry->config.attack.damage <= 0)
+        return false;
+    *out = entry->config.attack;
+    return true;
+}
+
 static patch_handle_t keep(patch_handle_t handle) {
     if (!handle || tefstd_vector_push_back(&handles, &handle))
         return handle;
@@ -844,6 +863,84 @@ static bool hook(patch_handle_t target, prefix_callback_t pre, postfix_callback_
     patchlib_uninstall_hook(id);
     return false;
 }
+
+void npc_town_sync_attack_sets(int total) {
+    static patch_handle_t f_attack_type = PATCH_NULL;
+    static patch_handle_t f_attack_chance = PATCH_NULL;
+    static patch_handle_t f_attack_time = PATCH_NULL;
+    static patch_handle_t f_attack_frames = PATCH_NULL;
+    static bool resolved = false;
+
+    bool has_attack = false;
+    for (size_t i = 0; i < tefstd_vector_size(&towns); ++i) {
+        const town_entry_t *entry = tefstd_vector_at(&towns, i);
+        if (entry->config.has_attack) {
+            has_attack = true;
+            break;
+        }
+    }
+    if (!has_attack)
+        return;
+
+    if (!resolved) {
+        resolved = true;
+        patch_handle_t ids = patchlib_type_get_type("Terraria.ID", "NPCID");
+        if (patchlib_is_valid(ids)) {
+            patch_handle_t sets = patchlib_type_get_inner_type(ids, "Sets");
+            if (patchlib_is_valid(sets)) {
+                f_attack_type = keep(patchlib_type_get_field(sets, "AttackType"));
+                f_attack_chance = keep(patchlib_type_get_field(sets, "AttackAverageChance"));
+                f_attack_time = keep(patchlib_type_get_field(sets, "AttackTime"));
+                f_attack_frames = keep(patchlib_type_get_field(sets, "AttackFrameCount"));
+            }
+            patchlib_free(ids);
+        }
+    }
+    if (!patchlib_is_valid(f_attack_type) || !patchlib_is_valid(f_attack_chance) ||
+        !patchlib_is_valid(f_attack_time) || !patchlib_is_valid(f_attack_frames))
+        return;
+
+    int written = 0;
+    patch_handle_t arr_type = read_object(f_attack_type, PATCH_NULL);
+    patch_handle_t arr_chance = read_object(f_attack_chance, PATCH_NULL);
+    patch_handle_t arr_time = read_object(f_attack_time, PATCH_NULL);
+    patch_handle_t arr_frames = read_object(f_attack_frames, PATCH_NULL);
+    for (size_t i = 0; i < tefstd_vector_size(&towns); ++i) {
+        town_entry_t *entry = tefstd_vector_at(&towns, i);
+        if (!entry->config.has_attack)
+            continue;
+        const terraria_npc_town_attack_t *atk = &entry->config.attack;
+        const int id = entry->npc->runtime_id;
+        if (id < 0 || id >= total || atk->damage <= 0 || atk->average_chance <= 0 ||
+            atk->attack_time <= 0 || atk->frame_count < 0) {
+            TEKLOG_WARN("城镇 NPC %d 攻击配置非法（damage=%d chance=%d "
+                        "time=%d frames=%d total=%d），跳过", id,
+                        atk->damage, atk->average_chance, atk->attack_time,
+                        atk->frame_count, total);
+            continue;
+        }
+        int attack_type = 3;   /* 近战挥击 */
+        int chance = atk->average_chance;
+        int time = atk->attack_time;
+        int frames = atk->frame_count;
+        if (patchlib_is_valid(arr_type))
+            patchlib_array_set(arr_type, (size_t) id, &attack_type);
+        if (patchlib_is_valid(arr_chance))
+            patchlib_array_set(arr_chance, (size_t) id, &chance);
+        if (patchlib_is_valid(arr_time))
+            patchlib_array_set(arr_time, (size_t) id, &time);
+        if (patchlib_is_valid(arr_frames))
+            patchlib_array_set(arr_frames, (size_t) id, &frames);
+        written++;
+    }
+    if (patchlib_is_valid(arr_type)) patchlib_free(arr_type);
+    if (patchlib_is_valid(arr_chance)) patchlib_free(arr_chance);
+    if (patchlib_is_valid(arr_time)) patchlib_free(arr_time);
+    if (patchlib_is_valid(arr_frames)) patchlib_free(arr_frames);
+    if (written)
+        TEKLOG_INFO("城镇 NPC：已写入 %d 条攻击 Sets（total=%d）", written, total);
+}
+
 
 static void install_town_hooks(void) {
     patch_handle_t npc = keep(patchlib_type_get_type("Terraria", "NPC"));
@@ -883,7 +980,11 @@ static void install_town_hooks(void) {
     patch_handle_t mood = keep(patchlib_type_get_type("Terraria.GameContent", "ShopHelper"));
     f_price_adjustment = field(mood, "_currentPriceAdjustment");
     f_happiness = field(mood, "_currentHappiness");
-    chat_ready = f_town_heads && f_price_adjustment && f_happiness &&
+    /* 邻居表过滤（见 nearby_mood_postfix）：不过滤会让 ProcessMood 越界，
+     * 自定义居民住在附近时，任何原版居民的对话/商店直接打不开。双端必装。 */
+    const bool nearby_ok =
+            hook(method(mood, "GetNearbyResidentNPCs", 3), NULL, nearby_mood_postfix);
+    chat_ready = f_town_heads && f_price_adjustment && f_happiness && nearby_ok &&
         hook(method(npc, "TypeToDefaultHeadIndex", 1), town_head_prefix, NULL) &&
         hook(method(npc, "GetChat", 0), chat_prefix, NULL) &&
         hook(method(npc, "GetBestiaryCreditId", 0), town_bestiary_credit_prefix, NULL) &&
@@ -915,7 +1016,7 @@ static void install_town_hooks(void) {
     if (!f_npc_count)
         room_rule = PATCH_NULL;
 #endif
-    arrival_ready = f_net_mode && f_category && f_spawn_timer && f_candidates && f_prioritized &&
+    arrival_ready = nearby_ok && f_net_mode && f_category && f_spawn_timer && f_candidates && f_prioritized &&
         f_room_manager && f_has_room && f_is_town_pet && m_any_npcs &&
         f_day_time && f_eclipse && f_invasion_type && f_best_x && f_best_y && m_select_town &&
         hook(room_rule, room_compatibility_prefix, NULL) &&
@@ -967,7 +1068,7 @@ static void install_town_hooks(void) {
     f_pages = field(gui, "GUIPageIcons");
     m_page_selected = method(pages, "IsPageSelected", 1);
     m_open_pages = method(pages, "OpenUI", 2);
-    shop_ready = stock_ready && f_talk && f_option_count && f_layout && f_icons && f_shop_icon &&
+    shop_ready = stock_ready && nearby_ok && f_talk && f_option_count && f_layout && f_icons && f_shop_icon &&
         f_gui && f_pages && m_page_selected && m_open_pages &&
         m_icon_texture && m_label &&
         hook(method(dialogue, "SetupButtonText", 6), NULL, shop_button_postfix) &&
@@ -983,12 +1084,6 @@ static void install_town_hooks(void) {
     chat_ready = chat_ready && f_head_order && f_npcs && m_local_player && m_mouse_world &&
         m_inventory_open && f_position && f_width && f_height &&
         hook(method(quick, "GetMouseNPC", 1), NULL, target_postfix);
-
-    if (!hook(method(mood, "GetNearbyResidentNPCs", 3), NULL, nearby_mood_postfix)) {
-        shop_ready = false;
-        arrival_ready = false;
-        chat_ready = false;
-    }
 #else
     m_talk = method(player, "get_talkNPC", 0);
     patch_handle_t interactions = keep(patchlib_type_get_type("Terraria.GameContent", "NPCInteractions"));
@@ -996,7 +1091,7 @@ static void install_town_hooks(void) {
     patch_handle_t action = actions ? keep(patchlib_type_get_inner_type(actions, "OpenShop")) : PATCH_NULL;
     f_action_index = field(action, "_shopIndex");
     m_register_shop = method(interactions, "Shop", 3);
-    shop_ready = stock_ready && m_talk && f_action_index && m_register_shop &&
+    shop_ready = stock_ready && nearby_ok && m_talk && f_action_index && m_register_shop &&
         hook(method(action, "Condition", 0), shop_condition_prefix, NULL) &&
         hook(method(action, "Interact", 0), shop_interact_prefix, NULL) &&
         hook(method(interactions, "Initialize", 0), NULL, register_desktop_shop);

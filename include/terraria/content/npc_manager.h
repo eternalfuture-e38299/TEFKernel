@@ -180,6 +180,17 @@ typedef struct terraria_npc_shop_offer_t {
     int copper;
 } terraria_npc_shop_offer_t;
 
+/** 主动近战攻击。原版 AI 入口靠 NPCID.Sets 四张表（AttackType 等），
+ * 执行段的伤害/判定矩形却按原版 type 硬编码——自定义 type 由内核
+ * 在挥击中点代打一次命中，帧动画走 FindFrame 攻击分支。 */
+typedef struct terraria_npc_town_attack_t {
+    int damage;          /* 挥击基础伤害 */
+    float knockback;     /* 击退 */
+    int average_chance;  /* AttackAverageChance：越大越少触发（原版商人 300） */
+    int attack_time;     /* AttackTime：单次挥击帧数 */
+    int frame_count;     /* AttackFrameCount：贴图攻击帧数，>=4 播攻击帧 */
+} terraria_npc_town_attack_t;
+
 typedef struct terraria_npc_town_config_t {
     const char *const *dialogue;
     size_t dialogue_count;
@@ -187,6 +198,9 @@ typedef struct terraria_npc_town_config_t {
     size_t shop_count;
     /* 单人世界定期计算到访资格时调用。空回调表示不加入原版候选表。 */
     bool (*can_move_in)(terraria_npc_handle_t *npc);
+    /* 可选：敌怪靠近时主动近战。has_attack 为 false 时忽略其余字段。 */
+    bool has_attack;
+    terraria_npc_town_attack_t attack;
 } terraria_npc_town_config_t;
 
 /* NPC 须已注册；配置引用的字符串和商品表须保留到注销。 */

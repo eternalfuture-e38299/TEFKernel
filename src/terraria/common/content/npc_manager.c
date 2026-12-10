@@ -54,8 +54,13 @@ static patch_handle_t f_npc_velocity = PATCH_NULL;      /* Entity.velocity */
 static patch_handle_t f_frame = PATCH_NULL;             /* NPC.frame (Rectangle) */
 static patch_handle_t f_frame_counter = PATCH_NULL;    /* NPC.frameCounter (double) */
 static patch_handle_t f_extra_frames_count = PATCH_NULL; /* NPCID.Sets.ExtraFramesCount */
+static patch_handle_t f_npc_ai = PATCH_NULL;            /* NPC.ai (float[]) */
+static patch_handle_t m_can_talk = PATCH_NULL;           /* NPC.get_CanTalk */
+static patch_handle_t f_attack_frame_count = PATCH_NULL; /* NPCID.Sets.AttackFrameCount */
+static patch_handle_t f_attack_time = PATCH_NULL;        /* NPCID.Sets.AttackTime */
 static patch_hook_id_t h_find_frame = PATCH_HOOK_INVALID_ID;
 static bool g_frame_fields_resolved = false;
+static bool g_find_frame_tried = false;
 
 /* NPC.type 字段偏移（dump.cs 确认实际偏移为 0x164），初始化时尝试通过 IL2CPP API 动态获取 */
 static int g_npc_type_offset = 0x164;
@@ -785,6 +790,11 @@ static void resize_npc_set_factory(const int new_size) {
     TEKLOG_INFO("npc resize: NPCID.Sets.Factory._size -> %d", new_size);
 }
 
+/* （已移除 _WIN64 的 NPCID.Count 按方法重写方案：兼容副本由
+ * PatchTerraria 摘除 Count 字段的 readonly，CoreCLR 不再折叠，
+ * 运行时抬高全局生效，与 Linux/Mono 一致。配套的 tefloader
+ * FieldReadHook / il2cpp_api 声明一并移除。） */
+
 void terraria_npc_manager_resize(void) {
     const size_t custom = tefstd_vector_size(&g_terraria_npc_registry);
     if (custom == 0)
@@ -849,8 +859,10 @@ void terraria_npc_manager_resize(void) {
     resize_npc_set_factory(new_size);
 
 #if !defined(__ANDROID__)
-    /* Main.DrawNPCs 的循环条件是 type < NPCID.Count；桌面端 Count 是
-     * static readonly，可以运行时抬高。手机端是 const，改不了。 */
+    /* Main.DrawNPCs 的循环条件是 type < NPCID.Count。桌面端 Count 是
+     * static readonly：Linux/Mono 无 JIT 折叠可直接抬高；Windows x64
+     * 兼容副本的 readonly 已由 PatchTerraria 摘除（CoreCLR 不再折叠
+     * 普通 static），同样直接抬高。手机端是 const，改不了。 */
     short total = (short) new_size;
     patchlib_field_set_value(npc_id_count, NULL, &total);
     short actual = 0;
@@ -860,6 +872,8 @@ void terraria_npc_manager_resize(void) {
                      (int) actual);
 #endif
     npc_town_resize_candidates(base, new_size);
+    /* 配置了 town.attack 的居民写入攻击 Sets（AI 入口与攻击帧）。 */
+    npc_town_sync_attack_sets(new_size);
 }
 
 /* ------------------------------------------------------------------ */
@@ -999,10 +1013,13 @@ static int append_boss_head_asset(patch_handle_t asset) {
 }
 
 /* NPC.SetDefaults(int Type, NPCSpawnParams) 后置 */
+static void ensure_find_frame_hook(void);   /* 惰性安装 FindFrame 钩子 */
+
 static void set_defaults_postfix(patch_handle_t this, void **args, void *result,
                                  const patch_method_signature_t *sig_info) {
     (void) result;
     (void) sig_info;
+    ensure_find_frame_hook();   /* 惰性安装，见函数注释 */
     if (!this || !args || !args[0] || !patchlib_is_valid(f_type))
         return;
 
@@ -1356,6 +1373,8 @@ static void invoke_custom_ai(terraria_npc_handle_t *h, patch_handle_t inst) {
     }
 }
 
+static void town_npc_swing(terraria_npc_handle_t *h, patch_handle_t this);
+
 #if defined(__ANDROID__)
 typedef void (*npc_ai_fn)(void *this);
 static npc_ai_fn g_orig_npc_ai = NULL;
@@ -1378,6 +1397,8 @@ static void npc_ai_detour(void *this) {
         return;
     }
     terraria_npc_handle_t *h = *pp;
+    /* 近战挥击代打（Android 走 typed hook 没有 ai_postfix）。 */
+    town_npc_swing(h, this);
     if (!h->npc_ops.ai) {
         g_orig_npc_ai(this);
         return;
@@ -1392,6 +1413,149 @@ static void npc_ai_detour(void *this) {
     invoke_custom_ai(h, this);
 }
 #endif
+
+/* 自定义城镇 NPC 的近战挥击代打：原版 AI_007 的攻击执行段（伤害/判定
+ * 矩形）按原版 type 硬编码，自定义 type 落到全 else 是 0 伤害 0 矩形。
+ * 入口与帧动画都由 NPCID.Sets 驱动（见 npc_town_sync_attack_sets），
+ * 命中由内核在挥击中点补一次（矩形简化为身前 32x32，不做视线检查）。
+ * TODO: 复刻原版 GetSwingStats 的摆动曲线与 CanHit 视线过滤。 */
+static void town_npc_swing(terraria_npc_handle_t *h, patch_handle_t this) {
+    if (!h || !patchlib_is_valid(this))
+        return;
+    terraria_npc_town_attack_t atk;
+    if (!npc_town_attack_stats(h, &atk) || atk.damage <= 0 || atk.attack_time <= 0)
+        return;
+
+    /* 惰性解析字段/方法 */
+    static patch_handle_t f_swing_ai = PATCH_NULL;         /* NPC.ai */
+    static patch_handle_t f_swing_friendly = PATCH_NULL;   /* NPC.friendly */
+    static patch_handle_t f_swing_damage = PATCH_NULL;      /* NPC.damage */
+    static patch_handle_t f_swing_dont_hurt = PATCH_NULL;   /* NPC.dontTakeDamage */
+    static patch_handle_t f_swing_net_update = PATCH_NULL;  /* NPC.netUpdate */
+    static patch_handle_t f_swing_pos = PATCH_NULL;         /* Entity.position */
+    static patch_handle_t f_swing_width = PATCH_NULL;       /* Entity.width */
+    static patch_handle_t f_swing_height = PATCH_NULL;      /* Entity.height */
+    static patch_handle_t f_swing_npcs = PATCH_NULL;        /* Main.npc */
+    static patch_handle_t f_swing_net_mode = PATCH_NULL;    /* Main.netMode */
+    static patch_handle_t m_strike = PATCH_NULL;            /* StrikeNPCNoInteraction */
+    static bool resolved = false;
+    if (!resolved) {
+        resolved = true;
+        f_swing_ai = patchlib_type_get_field(npc_class, "ai");
+        f_swing_friendly = patchlib_type_get_field(npc_class, "friendly");
+        f_swing_damage = patchlib_type_get_field(npc_class, "damage");
+        f_swing_dont_hurt = patchlib_type_get_field(npc_class, "dontTakeDamage");
+        f_swing_net_update = patchlib_type_get_field(npc_class, "netUpdate");
+        f_swing_pos = patchlib_type_get_field(npc_class, "position");
+        f_swing_width = patchlib_type_get_field(npc_class, "width");
+        f_swing_height = patchlib_type_get_field(npc_class, "height");
+        m_strike = patchlib_type_get_method_by_param_count(
+                npc_class, "StrikeNPCNoInteraction", 3);
+        patch_handle_t main_cls = patchlib_type_get_type("Terraria", "Main");
+        if (patchlib_is_valid(main_cls)) {
+            f_swing_npcs = patchlib_type_get_field(main_cls, "npc");
+            f_swing_net_mode = patchlib_type_get_field(main_cls, "netMode");
+            patchlib_free(main_cls);
+        }
+    }
+    if (!patchlib_is_valid(f_swing_ai) || !patchlib_is_valid(f_swing_friendly) ||
+        !patchlib_is_valid(f_swing_damage) ||
+        !patchlib_is_valid(f_swing_dont_hurt) || !patchlib_is_valid(f_swing_pos) ||
+        !patchlib_is_valid(f_swing_width) || !patchlib_is_valid(f_swing_height) ||
+        !patchlib_is_valid(f_swing_npcs) || !patchlib_is_valid(m_strike))
+        return;
+
+    /* 客机不代打（与原版执行段一致） */
+    if (patchlib_is_valid(f_swing_net_mode)) {
+        int net_mode = 0;
+        patchlib_field_get_value(f_swing_net_mode, PATCH_NULL, &net_mode);
+        if (net_mode == 1)
+            return;
+    }
+
+    /* 只在挥击中点（ai[1] == time/2）打一次 */
+    float ai0 = 0.0f, ai1 = 0.0f;
+    {
+        patch_handle_t ai_arr = PATCH_NULL;
+        patchlib_field_get_value(f_swing_ai, this, &ai_arr);
+        if (!patchlib_is_valid(ai_arr))
+            return;
+        patchlib_array_at(ai_arr, 0, &ai0);
+        patchlib_array_at(ai_arr, 1, &ai1);
+        patchlib_free(ai_arr);
+    }
+    if (ai0 != 15.0f)
+        return;
+    const int half = atk.attack_time / 2;
+    if (half < 1 || (int) ai1 != half)
+        return;
+
+    /* 攻击矩形：身前 32x32（矩形尺寸简化固定，原版商人同为 32） */
+    float pos[2] = {0.0f, 0.0f};
+    int width = 0, height = 0;
+    patchlib_field_get_value(f_swing_pos, this, pos);
+    patchlib_field_get_value(f_swing_width, this, &width);
+    patchlib_field_get_value(f_swing_height, this, &height);
+    if (width <= 0 || height <= 0)
+        return;
+    int sprite_dir = 0;
+    if (patchlib_is_valid(f_sprite_direction))
+        patchlib_field_get_value(f_sprite_direction, this, &sprite_dir);
+    if (sprite_dir == 0)
+        sprite_dir = 1;
+    const int reach = 16;
+    const float cx = pos[0] + (float) (width / 2) + (float) (sprite_dir * reach);
+    const float cy = pos[1] + (float) (height / 2);
+    const int sw = 32, sh = 32;
+
+    patch_handle_t npcs = PATCH_NULL;
+    patchlib_field_get_value(f_swing_npcs, PATCH_NULL, &npcs);
+    if (!patchlib_is_valid(npcs))
+        return;
+    const size_t count = patchlib_array_length(npcs);
+    int hits = 0;
+    for (size_t i = 0; i < count; ++i) {
+        patch_handle_t victim = PATCH_NULL;
+        if (!patchlib_array_at(npcs, i, &victim) ||
+            !patchlib_is_valid(victim))
+            continue;
+        bool active = false, friendly = false, dont_hurt = false;
+        int v_damage = 0;
+        patchlib_field_get_value(f_active, victim, &active);
+        if (!active) {
+            patchlib_free(victim);
+            continue;
+        }
+        patchlib_field_get_value(f_swing_friendly, victim, &friendly);
+        patchlib_field_get_value(f_swing_damage, victim, &v_damage);
+        patchlib_field_get_value(f_swing_dont_hurt, victim, &dont_hurt);
+        if (friendly || v_damage <= 0 || dont_hurt) {
+            patchlib_free(victim);
+            continue;
+        }
+        float v_pos[2] = {0.0f, 0.0f};
+        int v_width = 0, v_height = 0;
+        patchlib_field_get_value(f_swing_pos, victim, v_pos);
+        patchlib_field_get_value(f_swing_width, victim, &v_width);
+        patchlib_field_get_value(f_swing_height, victim, &v_height);
+        const bool intersect =
+                v_pos[0] < cx + (float) (sw / 2) &&
+                v_pos[0] + (float) v_width > cx - (float) (sw / 2) &&
+                v_pos[1] < cy + (float) (sh / 2) &&
+                v_pos[1] + (float) v_height > cy - (float) (sh / 2);
+        if (intersect) {
+            int dmg = atk.damage;
+            float kb = atk.knockback;
+            void *strike_args[3] = {&dmg, &kb, &sprite_dir};
+            patchlib_method_invoke_args(m_strike, victim, NULL, strike_args);
+            bool net_update = true;
+            patchlib_field_set_value(f_swing_net_update, victim, &net_update);
+            hits++;
+        }
+        patchlib_free(victim);
+    }
+    patchlib_free(npcs);
+}
 
 /* NPC.AI() 前置：自定义 NPC 默认跳过原版 AI */
 static bool ai_prefix(patch_handle_t this, void **args,
@@ -1415,11 +1579,13 @@ static void ai_postfix(patch_handle_t this, void **args, void *result,
     (void) result;
     (void) sig_info;
     terraria_npc_handle_t *h = custom_from_instance(this);
-    if (!h || !h->npc_ops.ai || !h->ai_after_vanilla)
+    if (!h)
+        return;
+    town_npc_swing(h, this);
+    if (!h->npc_ops.ai || !h->ai_after_vanilla)
         return;
     invoke_custom_ai(h, this);
 }
-
 /**
  * 原版 NPC.FindFrame 的城镇 NPC 分支是一张硬编码 switch（case 140..684
  * 等原版 type），自定义 type 匹配不到任何 case：
@@ -1428,9 +1594,12 @@ static void ai_postfix(patch_handle_t this, void **args, void *result,
  * 这里在 FindFrame 之后按原版“通用城镇 NPC”（向导/商人一类标准帧表）
  * 的分支补齐（NPC.cs FindFrame 落地分支）：
  *   · 落地时 spriteDirection 跟随 direction；
- *   · 静止用 0 号帧；
- *   · 移动从 2 号帧起按速度推进，循环到 npcFrameCount - ExtraFramesCount。
- * 攻击/坐姿/聊天等特殊状态暂未实现，走待机帧（TODO）。
+ *   · 静止用 0 号帧；移动从 2 号帧起按速度推进，循环到 npcFrameCount - ExtraFramesCount；
+ *   · 坐椅子（ai[0]=5）固定 num60-3 坐姿帧；待机小动作（ai[0]=2）0 与
+ *     num60-1 交替；近战挥击（ai[0]=15）按 AttackTime 进度取攻击帧；
+ *   · 与玩家聊天（ai[0]=3/4 + CanTalk）按原版时间轴播手势帧。
+ * 其余状态（20-22 等）原版对通用类型不改帧，保持待机即一致；
+ * 聊天时的表情气泡暂不生成（TODO）。
  */
 static void find_frame_postfix(patch_handle_t this, void **args, void *result,
                                const patch_method_signature_t *sig_info) {
@@ -1450,15 +1619,26 @@ static void find_frame_postfix(patch_handle_t this, void **args, void *result,
         f_npc_velocity = patchlib_type_get_field(npc_class, "velocity");
         f_frame = patchlib_type_get_field(npc_class, "frame");
         f_frame_counter = patchlib_type_get_field(npc_class, "frameCounter");
+        f_npc_ai = patchlib_type_get_field(npc_class, "ai");
         patch_handle_t pid = patchlib_type_get_type("Terraria.ID", "NPCID");
         if (patchlib_is_valid(pid)) {
             patch_handle_t sets = patchlib_type_get_inner_type(pid, "Sets");
             if (patchlib_is_valid(sets)) {
                 f_extra_frames_count =
                         patchlib_type_get_field(sets, "ExtraFramesCount");
+                f_attack_frame_count =
+                        patchlib_type_get_field(sets, "AttackFrameCount");
+                f_attack_time =
+                        patchlib_type_get_field(sets, "AttackTime");
                 patchlib_free(sets);
             }
             patchlib_free(pid);
+        }
+        patch_handle_t can_talk_prop = patchlib_type_get_property(npc_class,
+                                                                 "CanTalk");
+        if (patchlib_is_valid(can_talk_prop)) {
+            m_can_talk = patchlib_property_get_get_method(can_talk_prop);
+            patchlib_free(can_talk_prop);
         }
         if (!patchlib_is_valid(f_direction) ||
             !patchlib_is_valid(f_sprite_direction) ||
@@ -1524,6 +1704,128 @@ static void find_frame_postfix(patch_handle_t this, void **args, void *result,
     }
     if (total <= 0)
         return;
+
+    /* ai[0] 驱动的特殊状态（原版 FindFrame 通用城镇分支，NPC.cs）。
+     * 坐姿（ai[0]=20..22）原版对通用类型本就不改帧，保持待机即一致。 */
+    float ai0 = 0.0f, ai1 = 0.0f;
+    if (patchlib_is_valid(f_npc_ai)) {
+        patch_handle_t ai_arr = PATCH_NULL;
+        patchlib_field_get_value(f_npc_ai, this, &ai_arr);
+        if (patchlib_is_valid(ai_arr)) {
+            patchlib_array_at(ai_arr, 0, &ai0);
+            patchlib_array_at(ai_arr, 1, &ai1);
+            patchlib_free(ai_arr);
+        }
+    }
+
+    int attack_frames = 0, attack_time = -1;
+    if (patchlib_is_valid(f_attack_frame_count) && type >= 0) {
+        patch_handle_t arr = PATCH_NULL;
+        patchlib_field_get_value(f_attack_frame_count, NULL, &arr);
+        if (patchlib_is_valid(arr) && (size_t) type < patchlib_array_length(arr))
+            patchlib_array_at(arr, (size_t) type, &attack_frames);
+        if (patchlib_is_valid(arr)) patchlib_free(arr);
+    }
+    if (patchlib_is_valid(f_attack_time) && type >= 0) {
+        patch_handle_t arr = PATCH_NULL;
+        patchlib_field_get_value(f_attack_time, NULL, &arr);
+        if (patchlib_is_valid(arr) && (size_t) type < patchlib_array_length(arr))
+            patchlib_array_at(arr, (size_t) type, &attack_time);
+        if (patchlib_is_valid(arr)) patchlib_free(arr);
+    }
+    /* num60：普通动画帧与攻击帧的分界（原版 npcFrameCount - AttackFrameCount） */
+    const int num60 = total - attack_frames;
+
+    /* 坐在椅子上（ai[0]=5，AI_007 挂进 sittingManager 的状态）：
+     * 原版固定取 num60-3 号坐姿帧（637 城镇宠物例外，不适用于自定义）。 */
+    if (ai0 == 5.0f && num60 >= 3) {
+        frame[1] = frame_h * (num60 - 3);
+        counter = 0.0;
+        patchlib_field_set_value(f_frame, this, frame);
+        patchlib_field_set_value(f_frame_counter, this, &counter);
+        return;
+    }
+
+    /* 待机小动作（ai[0]=2，AI_007 随机触发）：0 号帧与 num60-1 交替
+     * （待机 40 帧后做 5 帧小动作）。 */
+    if (ai0 == 2.0f && num60 >= 1) {
+        counter += 1.0;
+        const int gesture = frame_h * (num60 - 1);
+        if (frame[1] / frame_h == num60 - 1 && counter >= 5.0) {
+            frame[1] = 0;
+            counter = 0.0;
+        } else if (frame[1] == 0 && counter >= 40.0) {
+            frame[1] = gesture;
+            counter = 0.0;
+        } else if (frame[1] != 0 && frame[1] != gesture) {
+            frame[1] = 0;
+            counter = 0.0;
+        }
+        patchlib_field_set_value(f_frame, this, frame);
+        patchlib_field_set_value(f_frame_counter, this, &counter);
+        return;
+    }
+
+    /* 近战挥击（ai[0]==15）：按 AttackTime 进度取 num60..num60+3 四帧。
+     * 未登记攻击帧的贴图（AttackFrameCount < 4）不进该分支。 */
+    if (ai0 == 15.0f && attack_frames >= 4 && attack_time > 0) {
+        counter += 1.0;
+        int num83 = frame[1] / frame_h;
+        if ((uint32_t) (num83 - num60) > 3u && num83 != 0) {
+            frame[1] = 0;
+            counter = 0.0;
+        }
+        const float num84 = ai1 / (float) attack_time;
+        int num85 = 0;
+        if (num84 > 0.65f)      num85 = num60;
+        else if (num84 > 0.5f)  num85 = num60 + 1;
+        else if (num84 > 0.35f) num85 = num60 + 2;
+        else if (num84 > 0.0f)  num85 = num60 + 3;
+        frame[1] = frame_h * num85;
+        patchlib_field_set_value(f_frame, this, frame);
+        patchlib_field_set_value(f_frame_counter, this, &counter);
+        return;
+    }
+
+    /* 与玩家聊天（CanTalk && ai[0]==3/4）：手势帧序列照抄原版时间轴。
+     * 原版在 216/320/70 帧处冒表情气泡，内核暂不生成（仅省略气泡，
+     * 帧选择一致）。帧数不足 6 的贴图跳过，避免取到负帧号。 */
+    bool can_talk = false;
+    if (patchlib_is_valid(m_can_talk))
+        patchlib_method_invoke_args(m_can_talk, this, &can_talk, NULL);
+    if (can_talk && (ai0 == 3.0f || ai0 == 4.0f) && total >= 6) {
+        counter += 1.0;
+        int num91 = frame[1] / frame_h;
+        int num62 = num60 - num91;
+        if ((uint32_t) (num62 - 1) > 1u && (uint32_t) (num62 - 4) > 1u &&
+            num91 != 0) {
+            frame[1] = 0;
+            counter = 0.0;
+        }
+        const bool flag5 = (ai0 == 3.0f);
+        int num92 = 0, num93 = 0;
+        if (counter < 10.0)          num92 = 0;
+        else if (counter < 16.0)     num92 = num60 - 5;
+        else if (counter < 46.0)     num92 = num60 - 4;
+        else if (counter < 60.0)     num92 = num60 - 5;
+        else if (counter < 216.0)    num92 = 0;
+        else if (counter < 286.0)    num92 = (fmod(counter, 12.0) < 8.0) ? num60 - 2 : 0;
+        else if (counter < 320.0)    num92 = 0;
+        else if (counter < 420.0)    num92 = (fmod(counter, 16.0) < 8.0) ? num60 - 2 : 0;
+        if (counter < 70.0)          num93 = 0;
+        else if (counter < 160.0)    num93 = (fmod(counter, 16.0) < 8.0) ? num60 - 2 : 0;
+        else if (counter < 166.0)    num93 = num60 - 5;
+        else if (counter < 186.0)    num93 = num60 - 4;
+        else if (counter < 200.0)    num93 = num60 - 5;
+        else if (counter < 320.0)    num93 = 0;
+        else if (counter < 326.0)    num93 = num60 - 1;
+        frame[1] = frame_h * (flag5 ? num92 : num93);
+        if (counter >= 420.0)
+            counter = 0.0;
+        patchlib_field_set_value(f_frame, this, frame);
+        patchlib_field_set_value(f_frame_counter, this, &counter);
+        return;
+    }
 
     if (v[0] == 0.0f) {
         /* 待机：0 号帧 */
@@ -2140,17 +2442,12 @@ void terraria_npc_manager_init(void) {
 #endif
     }
 
-    /* 城镇 NPC 朝向/走帧兜底（见 find_frame_postfix） */
-    patch_handle_t find_frame = patchlib_type_get_method_by_param_count(
-            npc_class, "FindFrame", 0);
-    if (patchlib_is_valid(find_frame)) {
-        h_find_frame = patchlib_install_prepost_hook(find_frame, NULL,
-                                                    find_frame_postfix);
-        TEKLOG_INFO("npc: hooked NPC.FindFrame (%d)", (int) h_find_frame);
-    } else {
-        TEKLOG_ERROR("npc: NPC.FindFrame not found");
-    }
-    patchlib_free(find_frame);
+    /* 城镇 NPC 朝向/走帧兜底（见 find_frame_postfix）。
+     * 必须惰性安装：FindFrame 的 IL 里（死代码）引用了
+     * TownNPCProfiles.Instance，hook 安装会强制 JIT 原方法，Mono 对引用
+     * 静态字段的代码会提前运行类型构造器 → TownNPCProfiles..cctor 在
+     * Main.Assets 创建前执行 → LegacyNPCProfile 构造里 Main.Assets.Request
+     * 空引用崩溃。等 Main.Assets 就绪（SetDefaults 后缀里探测）再装。 */
 
 #if defined(__ANDROID__)
     {
@@ -2173,6 +2470,46 @@ void terraria_npc_manager_init(void) {
     TEKLOG_INFO("npc: init done (base=%d, custom=%zu)",
                 g_npc_base,
                 tefstd_vector_size(&g_terraria_npc_registry));
+}
+
+/* 惰性安装 FindFrame 钩子（时机说明见 init 末尾注释）。
+ * 由 set_defaults_postfix 触发，但第一次 SetDefaults 仍可能早于
+ * Main.Assets 赋值（Main..ctor 里才创建），所以先探测 Main.Assets，
+ * 未就绪就返回、等下一次 SetDefaults 再试。 */
+static void ensure_find_frame_hook(void) {
+    if (h_find_frame != PATCH_HOOK_INVALID_ID)
+        return;
+    static patch_handle_t f_main_assets = PATCH_NULL;
+    static bool assets_resolved = false;
+    if (!assets_resolved) {
+        assets_resolved = true;
+        patch_handle_t main_cls = patchlib_type_get_type("Terraria", "Main");
+        if (patchlib_is_valid(main_cls)) {
+            f_main_assets = patchlib_type_get_field(main_cls, "Assets");
+            patchlib_free(main_cls);
+        }
+    }
+    if (patchlib_is_valid(f_main_assets)) {
+        patch_handle_t assets = PATCH_NULL;
+        patchlib_field_get_value(f_main_assets, NULL, &assets);
+        const bool ready = patchlib_is_valid(assets);
+        patchlib_free(assets);
+        if (!ready)
+            return;   /* Main.Assets 还没创建，下次再试 */
+    }
+    if (g_find_frame_tried)
+        return;
+    g_find_frame_tried = true;
+    patch_handle_t find_frame = patchlib_type_get_method_by_param_count(
+            npc_class, "FindFrame", 0);
+    if (patchlib_is_valid(find_frame)) {
+        h_find_frame = patchlib_install_prepost_hook(find_frame, NULL,
+                                                    find_frame_postfix);
+        TEKLOG_INFO("npc: hooked NPC.FindFrame (lazy, %d)", (int) h_find_frame);
+    } else {
+        TEKLOG_ERROR("npc: NPC.FindFrame not found");
+    }
+    patchlib_free(find_frame);
 }
 
 void terraria_npc_manager_destroy(void) {

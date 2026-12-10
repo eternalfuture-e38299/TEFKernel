@@ -10,6 +10,7 @@
  * 这样玩家在游戏原生菜单里改键后，Mod 无需自行维护键码映射。
  *******************************************************************************/
 
+#include "internal/native_string.h"
 #include "internal/terraria/content/keybind_manager.h"
 
 #if !defined(__ANDROID__)
@@ -321,7 +322,7 @@ static bool list_get_string(patch_handle_t list, int index, char *out, size_t ou
     void *args[1] = {&index};
     if (!patchlib_method_invoke_args(m_list_get, list, &str, args) || !is_valid_handle(str))
         return false;
-    char *text = patchlib_string_cstr(str);
+    char *text = tef_native_string_copy(str);
     if (text) {
         copy_str(out, out_size, text);
         free(text);

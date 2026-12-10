@@ -5,6 +5,7 @@
  * 同一个世界内作为「存档内索引」使用，读档时重新解析并重映射。
  *******************************************************************************/
 
+#include "internal/native_string.h"
 #include "internal/terraria/save/tef_tile_save.h"
 
 #include <stdio.h>
@@ -1108,7 +1109,7 @@ static void log_managed_exception(const char *tag, patch_handle_t exception) {
     patch_handle_t text_handle = PATCH_NULL;
     patchlib_method_invoke_args(to_string, exception, &text_handle, NULL);
     if (patchlib_is_valid(text_handle)) {
-        char *text = patchlib_string_cstr(text_handle);
+        char *text = tef_native_string_copy(text_handle);
         if (text) {
             TEKLOG_ERROR("%s: %s", tag, text);
             free(text);

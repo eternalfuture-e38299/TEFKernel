@@ -38,6 +38,7 @@ public abstract class Program
     public static readonly LibLoader TefKernelLib = new();
     private static InitAryDelegate? _initAry;
 
+    [STAThread]
     public static void Main(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
@@ -296,6 +297,13 @@ public abstract class Program
                 return asm;
             }
 
+#if NET10_0_OR_GREATER
+            // The x64 copy has rewritten dependencies beside the game.
+            var dependencyPath = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(_exePath))!,
+                simpleName + ".dll");
+            if (File.Exists(dependencyPath))
+                return LoadFrom(dependencyPath);
+#endif
             switch (simpleName)
             {
                 case "Newtonsoft.Json":
@@ -378,7 +386,9 @@ public abstract class Program
         }
 
         // Load embedded dependencies first
+#if !NET10_0_OR_GREATER
         LoadEmbeddedDependencies();
+#endif
 
         // Verify the file before loading
         var fileInfo = new FileInfo(_exePath);

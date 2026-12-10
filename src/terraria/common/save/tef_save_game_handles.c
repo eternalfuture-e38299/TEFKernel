@@ -20,6 +20,7 @@
  * Created: 2026/10/28
  *******************************************************************************/
 
+#include "internal/native_string.h"
 #include "internal/terraria/save/tef_save_game_handles.h"
 
 #include <string.h>
@@ -40,7 +41,7 @@ char *tef_save_invoke_get_str(patch_handle_t method, patch_handle_t instance) {
   patch_handle_t s = PATCH_NULL;
   patchlib_method_invoke_args(method, instance, &s, NULL);
   if (!patchlib_is_valid(s)) return NULL;
-  char *c = patchlib_string_cstr(s);
+  char *c = tef_native_string_copy(s);
   patchlib_free(s);
   return c;
 }
