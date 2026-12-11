@@ -137,6 +137,15 @@ public static class Field
                 }
             }
 
+            // 值类型字段直读：不走 FieldInfo.GetValue（反射 + 装箱）。
+            // 光照扫描每帧会对屏幕上每个活跃图格读一次 Tile.type，这里是热路径。
+            var fastGetter = FieldAccessors.Get(field);
+            if (fastGetter != null)
+            {
+                fastGetter(target, returnValuePtr);
+                return;
+            }
+
             // 获取字段值
             var value = field.GetValue(target);
             var fieldType = field.FieldType;
@@ -166,7 +175,7 @@ public static class Field
                 *(IntPtr*)returnValuePtr = ptr;
             }
 
-            Logger.Debug($"Field '{field.Name}' read successfully");
+            // 热路径：字段读写每帧成百上千次，不要在这里打日志。
         }
         catch (Exception ex)
         {
@@ -235,7 +244,6 @@ public static class Field
             }
 
             field.SetValue(target, value);
-            Logger.Debug($"Field '{field.Name}' set to: {value ?? "null"}");
             return true;
         }
         catch (Exception ex)

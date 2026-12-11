@@ -231,6 +231,9 @@ public static class Method
         try
         {
             var method = (MethodBase)Utils.PtrToObject(methodPtr)!;
+            /* 参数列表与快速调用器都按方法缓存：反射 Invoke 每次都会重新
+             * GetParameters() 并走一遍绑定，GUI 每帧几百次绘制调用扛不住。 */
+            var prepared = FastInvoke.Prepare(method);
 
             // 获取目标对象
             object? target = null;
@@ -240,7 +243,7 @@ public static class Method
             object?[]? parameters = null;
             if (paramsPtr != null)
             {
-                var paramInfos = method.GetParameters();
+                var paramInfos = prepared.Parameters;
                 var paramCount = paramInfos.Length;
                 parameters = new object[paramCount];
 
@@ -261,7 +264,11 @@ public static class Method
             // 调用方法
             object? result = null;
 
-            if (method.IsConstructor)
+            if (prepared.Invoke != null)
+            {
+                result = prepared.Invoke(target, parameters ?? new object[0]);
+            }
+            else if (method.IsConstructor)
             {
                 var constructor = method as ConstructorInfo;
                 if (constructor != null) result = constructor.Invoke(parameters);

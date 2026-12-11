@@ -168,6 +168,10 @@ DEFINE_FUNCTION(int, terraria_item_manager_reserve_accessory_slot, const char *s
 DEFINE_FUNCTION(bool, terraria_item_manager_set_accessory_texture,
                 const char *slot, int index, patch_handle_t asset)
 
+/** 撤销尚未写入贴图数组的外观资源；返回是否移除了待处理项 */
+DEFINE_FUNCTION(bool, terraria_item_manager_cancel_accessory_texture,
+                patch_handle_t asset)
+
 /** 外观槽位贴图是否已经写入 TextureAssets（未完成前不要把 Item.<slot>Slot 指过去） */
 DEFINE_FUNCTION(bool, terraria_item_manager_accessory_texture_ready,
                 const char *slot, int index)

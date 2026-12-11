@@ -2629,17 +2629,19 @@ static bool kill_tile_get_item_drops_prefix(patch_handle_t this, void **args,
     int item_id = 0;
     int stack = 1;
 
-    if (h->tile_ops.get_drop) {
-        if (!h->tile_ops.get_drop(h, x, y, &item_id, &stack)) {
+    /* on_drop 返回 nil 表示“本次不接管”，要回落到静态 drop 配置；
+     * 显式 return false 才表示“本次不掉落”（Lua 包装里已经把它转成 handled=true）。 */
+    const bool drop_handled = h->tile_ops.get_drop
+            ? h->tile_ops.get_drop(h, x, y, &item_id, &stack)
+            : false;
+    if (!drop_handled) {
+        if (h->drop_item_id > 0) {
+            item_id = h->drop_item_id;
+            stack = h->drop_stack > 0 ? h->drop_stack : 1;
+        } else {
             item_id = 0;
             stack = 0;
         }
-    } else if (h->drop_item_id > 0) {
-        item_id = h->drop_item_id;
-        stack = h->drop_stack > 0 ? h->drop_stack : 1;
-    } else {
-        item_id = 0;
-        stack = 0;
     }
 
     if (args[3]) **(int **)args[3] = item_id;

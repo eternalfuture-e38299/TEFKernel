@@ -3134,6 +3134,22 @@ typedef struct {
 static pending_accessory_t g_pending_accessories[64];
 static int g_pending_accessory_count;
 
+bool terraria_item_manager_cancel_accessory_texture(patch_handle_t asset) {
+    if (!patchlib_is_valid(asset)) return false;
+    bool removed = false;
+    for (int i = 0; i < g_pending_accessory_count;) {
+        if (g_pending_accessories[i].asset != asset) {
+            ++i;
+            continue;
+        }
+        --g_pending_accessory_count;
+        memmove(&g_pending_accessories[i], &g_pending_accessories[i + 1],
+                (size_t)(g_pending_accessory_count - i) * sizeof(g_pending_accessories[0]));
+        removed = true;
+    }
+    return removed;
+}
+
 static void apply_pending_accessories_now(void) {
     for (int i = 0; i < g_pending_accessory_count; ++i)
         apply_accessory_texture(g_pending_accessories[i].slot,

@@ -1023,13 +1023,14 @@ void terraria_buff_manager_init_localized_text(void) {
             char *desc_key_buf = terraria_entity_make_key(TEF_ENTITY(current), "buff_tooltip");
             if (desc_key_buf) {
                 TEKLOG_INFO("buff l10n: get desc text %s", desc_key_buf);
-                patch_handle_t desc_key_str = patchlib_string_create(desc_key_buf);
-                patch_handle_t desc_lt = terraria_language_manager_get_localized_text(desc_key_str);
+                /* get_localized_text 要的是 C 字符串键名，不能把托管字符串句柄传进去
+                 * （否则查不到、desc_lt 无效，描述会停留在原版的 BuffDescription.Count） */
+                patch_handle_t desc_lt =
+                        terraria_language_manager_get_localized_text(desc_key_buf);
                 TEKLOG_INFO("buff l10n: desc text=%d", patchlib_is_valid(desc_lt) ? 1 : 0);
                 if (patchlib_is_valid(desc_lt))
                     patchlib_array_set(desc_cache, target_index, &desc_lt);
                 patchlib_free(desc_lt);
-                patchlib_free(desc_key_str);
                 free(desc_key_buf);
             }
         }

@@ -287,6 +287,13 @@ public static unsafe class HookManager
     /// <summary>
     ///     准备 Hook 执行环境
     /// </summary>
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<MethodBase, ParameterInfo[]> s_parameterCache = new();
+
+    private static ParameterInfo[] GetParametersCached(MethodBase method)
+    {
+        return s_parameterCache.GetValue(method, m => m.GetParameters());
+    }
+
     private static HookContext PrepareContext(MethodBase method, object? instance, object[]? args, ref object? result)
     {
         var context = new HookContext
@@ -308,7 +315,7 @@ public static unsafe class HookManager
             context.InstanceHandle = Utils.ObjectToPtr(instance);
 
         // 准备参数指针数组
-        var parameters = method.GetParameters();
+        var parameters = GetParametersCached(method);
         context.ArgsPtr = (void**)Marshal.AllocHGlobal(IntPtr.Size * parameters.Length);
         context.OriginalArgs = new object?[parameters.Length];
 
@@ -337,14 +344,11 @@ public static unsafe class HookManager
                 if (context.OriginalArgs[i] != null)
                 {
                     Utils.SetNativeValue(dataPtr, context.OriginalArgs[i]);
-                    Logger.Debug($"PrepareContext: ref/out param {i}, type={elementType.Name}, " +
-                                 $"value={context.OriginalArgs[i]}");
                 }
                 else
                 {
                     var p = (byte*)dataPtr;
                     for (var b = 0; b < elemSize; b++) p[b] = 0;
-                    Logger.Debug($"PrepareContext: ref/out param {i}, type={elementType.Name}, value=null (zeroed)");
                 }
 
                 Marshal.WriteIntPtr(ptr, dataPtr);
@@ -475,7 +479,6 @@ public static unsafe class HookManager
                     }
                 }
 
-                Logger.Debug($"WriteBackParameters: ref/out param {i}, value={args[i]}");
             }
             else if (!Utils.IsValueType(paramInfo.ParameterType))
             {
