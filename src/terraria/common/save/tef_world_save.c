@@ -28,6 +28,7 @@
 #include "internal/terraria/content/item_manager.h"
 #include "internal/terraria/content/prefix_manager.h"
 #include "internal/terraria/save/tef_save_game_handles.h"
+#include "internal/terraria/save/tef_npc_save.h"
 #include "internal/terraria/save/tef_save_format.h"
 #include "internal/terraria/save/tef_tile_save.h"
 #include "patchlib/field.h"
@@ -50,6 +51,26 @@ static char *world_tef_save_base(void) {
 
 char *tef_world_save_base_path(void) {
   return world_tef_save_base();
+}
+
+bool tef_world_save_current_revision(uint32_t *revision) {
+    patch_handle_t main = patchlib_type_get_type("Terraria", "Main");
+    if (!main) return false;
+    patch_handle_t metadata_field = patchlib_type_get_field(main, "WorldFileMetadata");
+    patch_handle_t klass = patchlib_type_get_type("Terraria.IO", "FileMetadata");
+    patch_handle_t field = patchlib_is_valid(klass)
+            ? patchlib_type_get_field(klass, "Revision") : PATCH_NULL;
+    patch_handle_t metadata = PATCH_NULL;
+    if (patchlib_is_valid(metadata_field))
+        patchlib_field_get_value(metadata_field, PATCH_NULL, &metadata);
+    const bool ok = patchlib_is_valid(metadata) && patchlib_is_valid(field);
+    if (ok) patchlib_field_get_value(field, metadata, revision);
+    patchlib_free(metadata);
+    patchlib_free(field);
+    patchlib_free(klass);
+    patchlib_free(metadata_field);
+    patchlib_free(main);
+    return ok;
 }
 
 static void write_chests_seg(tef_save_wbuf_t *seg) {
@@ -174,21 +195,27 @@ static void save_world_chests(void) {
   tef_save_wbuf_t res    = { .ok = true };
   tef_save_wbuf_t tiles  = { .ok = true };
 
+  tef_save_wbuf_t npcs   = { .ok = true };
+
   write_chests_seg(&chests);
   tef_tile_save_write_seg(&tiles);
 
-  const tef_save_seg_out_t segs[3] = {
+  tef_npc_save_write_seg(&npcs);
+
+  const tef_save_seg_out_t segs[4] = {
     {.id = TEF_SAVE_SEG_CHESTS,   .data = chests.data, .len = (uint32_t)chests.len },
     {.id = TEF_SAVE_SEG_TILES,    .data = tiles.data,  .len = (uint32_t)tiles.len  },
     {.id = TEF_SAVE_SEG_RESEARCH, .data = res.data,    .len = (uint32_t)res.len    },
+    {.id = TEF_SAVE_SEG_NPCS,     .data = npcs.data,   .len = (uint32_t)npcs.len   },
   };
-  if (chests.ok && res.ok && tiles.ok &&
-      tef_save_file_write(path, TEF_SAVE_KIND_WORLD, segs, 3))
+  if (chests.ok && res.ok && tiles.ok && npcs.ok &&
+      tef_save_file_write(path, TEF_SAVE_KIND_WORLD, segs, 4))
     TEKLOG_DEBUG("tef_save_world_save: saved to %s", path);
 
   tef_save_wb_free(&chests);
   tef_save_wb_free(&res);
   tef_save_wb_free(&tiles);
+  tef_save_wb_free(&npcs);
 }
 
 /* ================================================================
@@ -418,5 +445,6 @@ void tef_world_save_init(void) {
     patchlib_free(load_chests);
   }
 
+  tef_npc_save_init(worldfile_class);
   patchlib_free(worldfile_class);
 }

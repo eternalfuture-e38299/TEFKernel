@@ -364,7 +364,6 @@ Working Directory/
 
 ```text
 libplugin.android.arm64.so
-libplugin.android.arm.so
 libplugin.linux.x64.so
 libplugin.linux.x86.so
 plugin.windows.x64.dll

@@ -137,6 +137,9 @@ typedef struct terraria_npc_handle_t {
     int runtime_id;                    /*<< 由内核分配 */
     int frames;                        /*<< 竖向帧数（Main.npcFrameCount[type]），0 = 1 */
     bool ai_after_vanilla;             /*<< true = 原版 AI 先跑，再调用 ai */
+    bool auto_facing;                  /*<< true = 内核在 FindFrame 后自动把
+                                        *   spriteDirection 同步为 direction；
+                                        *   aiStyle == 7 的城镇 NPC 恒自动处理 */
     terraria_npc_ops_t npc_ops;
     float spawn_weight;                  /*<< 自然生成权重；<= 0 禁止自然生成 */
     uint32_t spawn_time;                 /*<< TEF_NPC_SPAWN_DAY / NIGHT，0 = 不限 */
@@ -170,6 +173,44 @@ DEFINE_FUNCTION(int, terraria_npc_id_get_count)
  * @return 成功返回 Main.npc 下标，失败返回 -1
  */
 DEFINE_FUNCTION(int, terraria_npc_manager_spawn, int runtime_id, float x, float y)
+
+/** 城镇 NPC 商店的基础价格，单位为铜币。 */
+typedef struct terraria_npc_shop_offer_t {
+    int item_id;
+    int copper;
+} terraria_npc_shop_offer_t;
+
+/** 主动近战攻击。原版 AI 入口靠 NPCID.Sets 四张表（AttackType 等），
+ * 执行段的伤害/判定矩形却按原版 type 硬编码——自定义 type 由内核
+ * 在挥击中点代打一次命中，帧动画走 FindFrame 攻击分支。 */
+typedef struct terraria_npc_town_attack_t {
+    int damage;          /* 挥击基础伤害 */
+    float knockback;     /* 击退 */
+    int average_chance;  /* AttackAverageChance：越大越少触发（原版商人 300） */
+    int attack_time;     /* AttackTime：单次挥击帧数 */
+    int frame_count;     /* AttackFrameCount：贴图攻击帧数，>=4 播攻击帧 */
+} terraria_npc_town_attack_t;
+
+typedef struct terraria_npc_town_config_t {
+    const char *const *dialogue;
+    size_t dialogue_count;
+    const terraria_npc_shop_offer_t *shop;
+    size_t shop_count;
+    /* 单人世界定期计算到访资格时调用。空回调表示不加入原版候选表。 */
+    bool (*can_move_in)(terraria_npc_handle_t *npc);
+    /* 可选：敌怪靠近时主动近战。has_attack 为 false 时忽略其余字段。 */
+    bool has_attack;
+    terraria_npc_town_attack_t attack;
+} terraria_npc_town_config_t;
+
+/* NPC 须已注册；配置引用的字符串和商品表须保留到注销。 */
+DEFINE_FUNCTION(bool, terraria_npc_manager_configure_town,
+                terraria_npc_handle_t *npc, const terraria_npc_town_config_t *config)
+
+/* 配置城镇 NPC 后、首次绘制前设置头像。回调返回由内核释放的 Asset<Texture2D> 句柄。 */
+DEFINE_FUNCTION(bool, terraria_npc_manager_configure_town_head,
+                terraria_npc_handle_t *npc,
+                patch_handle_t (*get_head)(terraria_npc_handle_t *npc))
 
 /** 在指定位置掉落一个物品（内核内部走 Item.NewItem） */
 DEFINE_FUNCTION(int, terraria_npc_manager_drop_item, int item_id, float x, float y,

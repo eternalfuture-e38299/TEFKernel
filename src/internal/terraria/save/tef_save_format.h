@@ -72,6 +72,7 @@ typedef enum : uint8_t {
 #define TEF_SAVE_SEG_CHESTS    0x05u
 #define TEF_SAVE_SEG_KEYBINDS  0x06u
 #define TEF_SAVE_SEG_TILES     0x07u
+#define TEF_SAVE_SEG_NPCS      0x08u
 
 /* ---- tag 构造 ---- */
 #define TEF_SAVE_TAG(seg, sub, field) \

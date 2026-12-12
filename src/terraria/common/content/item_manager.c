@@ -1048,6 +1048,22 @@ static void rebuild_item_creative_sorting_postfix(
 }
 
 #if !defined(__ANDROID__)
+/* Older desktop loaders return the managed bool but do not copy out int
+ * values back to native memory. Let Terraria count if that happens. */
+static bool add_research_progress(patch_handle_t query, patch_handle_t tracker,
+                                  int id, int *researched, int *total) {
+    int have = -1, needed = -1;
+    bool eligible = false;
+    void *args[] = { &id, &have, &needed };
+    if (!patchlib_method_invoke_args(query, tracker, &eligible, args))
+        return false;
+    if (!eligible) return true;
+    if (have < 0 || needed <= 0) return false;
+    ++*total;
+    if (have >= needed) ++*researched;
+    return true;
+}
+
 /* PC 的 Harmony postfix 不能安全写 out 参数，因此用 prefix 完整复刻原统计，
  * 写完两个 out 后跳过原方法。 */
 static bool count_fully_researched_items_prefix(
@@ -1064,28 +1080,17 @@ static bool count_fully_researched_items_prefix(
         if (!patchlib_is_valid(m_try)) break;
         int researched = 0, total = 0;
         const int base = terraria_item_id_get_count();
-        for (int id = 0; id < base; ++id) {
-            int have = 0, needed = 0;
-            bool valid = false;
-            void *try_args[3] = { &id, &have, &needed };
-            if (patchlib_method_invoke_args(m_try, this, &valid, try_args) && valid) {
-                total++;
-                if (have >= needed) researched++;
-            }
-        }
+        bool valid = true;
+        for (int id = 0; valid && id < base; ++id)
+            valid = add_research_progress(m_try, this, id, &researched, &total);
         const size_t count = tefstd_vector_size(&g_terraria_item_registry);
-        for (size_t i = 0; i < count; ++i) {
+        for (size_t i = 0; valid && i < count; ++i) {
             terraria_item_handle_t **pp = tefstd_vector_at(&g_terraria_item_registry, i);
             if (!pp || !*pp || (*pp)->runtime_id < 0 || (*pp)->sacrifice_count <= 0)
                 continue;
-            int id = (*pp)->runtime_id, have = 0, needed = 0;
-            bool valid = false;
-            void *try_args[3] = { &id, &have, &needed };
-            if (patchlib_method_invoke_args(m_try, this, &valid, try_args) && valid) {
-                total++;
-                if (have >= needed) researched++;
-            }
+            valid = add_research_progress(m_try, this, (*pp)->runtime_id, &researched, &total);
         }
+        if (!valid || total == 0) break;
         **(int **)args[0] = researched;
         **(int **)args[1] = total;
         completed = true;
@@ -3128,6 +3133,22 @@ typedef struct {
 
 static pending_accessory_t g_pending_accessories[64];
 static int g_pending_accessory_count;
+
+bool terraria_item_manager_cancel_accessory_texture(patch_handle_t asset) {
+    if (!patchlib_is_valid(asset)) return false;
+    bool removed = false;
+    for (int i = 0; i < g_pending_accessory_count;) {
+        if (g_pending_accessories[i].asset != asset) {
+            ++i;
+            continue;
+        }
+        --g_pending_accessory_count;
+        memmove(&g_pending_accessories[i], &g_pending_accessories[i + 1],
+                (size_t)(g_pending_accessory_count - i) * sizeof(g_pending_accessories[0]));
+        removed = true;
+    }
+    return removed;
+}
 
 static void apply_pending_accessories_now(void) {
     for (int i = 0; i < g_pending_accessory_count; ++i)

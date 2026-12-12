@@ -51,10 +51,7 @@ public class Tefloader {
     private static final String KEY_MODE = "mode";
 
     // Kernel file constants
-    private static final String KERNEL_BASE_NAME = "libtefkernel.android";
-    private static final String KERNEL_FILE_EXTENSION = ".so";
-    private static final String ARM64_V8A = "arm64-v8a";
-    private static final String ARMEABI_V7A = "armeabi-v7a";
+    private static final String KERNEL_FILE_NAME = "libtefkernel.android.arm64-v8a.so";
     private static final String KERNEL_SUB_DIR = "tefkernel";
 
     @SuppressLint("UnsafeDynamicallyLoadedCode")
@@ -62,19 +59,16 @@ public class Tefloader {
         Log.i(TAG, "Tefloader.initTefKernel() started");
 
         try {
-            // Step 1: Detect architecture
-            Log.d(TAG, "Detecting device architecture...");
-            String arch = getCurrentApplicationArchitecture();
-            Log.i(TAG, "Detected architecture: " + arch);
-
-            if (!arch.equals(ARM64_V8A) && !arch.equals(ARMEABI_V7A)) {
-                Log.e(TAG, "Unsupported architecture: " + arch);
+            String arch = System.getProperty("os.arch", "");
+            if (!android.os.Process.is64Bit() ||
+                    !("aarch64".equalsIgnoreCase(arch) || "arm64".equalsIgnoreCase(arch))) {
+                Log.e(TAG, "TEFKernel requires an ARM64 process: " + arch);
                 return;
             }
 
             // Step 2: Get kernel file path
             Log.d(TAG, "Getting kernel file path...");
-            String kernelPath = getKernelPath(context, arch);
+            String kernelPath = getKernelPath(context);
             if (kernelPath == null) {
                 Log.e(TAG, "Failed to get kernel file path");
                 return;
@@ -92,7 +86,7 @@ public class Tefloader {
             try {
                 // Step 4: Copy file to app private directory
                 Log.d(TAG, "Copying kernel to cache...");
-                File copiedFile = copyKernelToCache(context, arch, kernelFd);
+                File copiedFile = copyKernelToCache(context, kernelFd);
 
                 if (copiedFile == null || !copiedFile.exists()) {
                     Log.e(TAG, "File copy failed");
@@ -124,49 +118,14 @@ public class Tefloader {
         }
     }
 
-    private static String getCurrentApplicationArchitecture() {
-        String detectedArch = ARM64_V8A;
-
-        try {
-            Process process = Runtime.getRuntime().exec("cat /proc/self/maps");
-            java.io.BufferedReader reader = new java.io.BufferedReader(
-                new java.io.InputStreamReader(process.getInputStream()));
-
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (line.contains(ARM64_V8A)) {
-                    detectedArch = ARM64_V8A;
-                    break;
-                }
-                if (line.contains(ARMEABI_V7A)) {
-                    detectedArch = ARMEABI_V7A;
-                    break;
-                }
-            }
-            reader.close();
-            process.waitFor();
-
-        } catch (Exception e) {
-            // Fallback to system property
-            String archProperty = System.getProperty("os.arch", "unknown");
-            if (archProperty.contains("aarch64") || archProperty.contains("arm64")) {
-                detectedArch = ARM64_V8A;
-            } else if (archProperty.contains("arm")) {
-                detectedArch = ARMEABI_V7A;
-            }
-        }
-
-        return detectedArch;
-    }
-
-    private static String getKernelPath(Context context, String arch) {
+    private static String getKernelPath(Context context) {
         String dirPath = getDirectoryPath(context, METHOD_GET_EXTERNAL_DIR);
         if (dirPath == null) {
             return null;
         }
 
         File kernelFile = new File(new File(dirPath, KERNEL_SUB_DIR),
-                                  KERNEL_BASE_NAME + "." + arch + KERNEL_FILE_EXTENSION);
+                                  KERNEL_FILE_NAME);
 
         String kernelPath = kernelFile.getAbsolutePath();
 
@@ -248,9 +207,9 @@ public class Tefloader {
         return null;
     }
 
-    private static File copyKernelToCache(Context context, String arch, ParcelFileDescriptor kernelFd) throws IOException {
+    private static File copyKernelToCache(Context context, ParcelFileDescriptor kernelFd) throws IOException {
         File cacheDir = context.getFilesDir();
-        File kernelFile = new File(cacheDir, "libtefkernel.android." + arch + ".so");
+        File kernelFile = new File(cacheDir, KERNEL_FILE_NAME);
 
         // Delete old file if exists
         if (kernelFile.exists()) {

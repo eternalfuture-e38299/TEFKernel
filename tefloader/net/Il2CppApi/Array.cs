@@ -251,6 +251,98 @@ public static class Array
         }
     }
 
+    // 按指定维度扩容多维数组，保持其它维度不变。
+    public static IntPtr il2cpp_array_resize_dimension(
+        IntPtr arrayPtr, int dimension, int newSize, IntPtr dvalue)
+    {
+        if (arrayPtr == IntPtr.Zero || dimension < 0 || newSize <= 0)
+            return IntPtr.Zero;
+        try
+        {
+            var handle = GCHandle.FromIntPtr(arrayPtr);
+            var array = (System.Array)handle.Target;
+            if (array == null || dimension >= array.Rank)
+                return IntPtr.Zero;
+            var lengths = new int[array.Rank];
+            for (var i = 0; i < array.Rank; i++)
+                lengths[i] = array.GetLength(i);
+            if (newSize <= lengths[dimension])
+                return arrayPtr;
+
+            var elementType = array.GetType().GetElementType();
+            if (elementType == null)
+                return IntPtr.Zero;
+            var newArray = System.Array.CreateInstance(elementType, lengths);
+            lengths[dimension] = newSize;
+            newArray = System.Array.CreateInstance(elementType, lengths);
+
+            CopyOverlap(array, newArray);
+            if (dvalue != IntPtr.Zero)
+            {
+                object? value;
+                if (elementType.IsValueType)
+                    value = Marshal.PtrToStructure(dvalue, elementType);
+                else
+                {
+                    try { value = GCHandle.FromIntPtr(dvalue).Target; }
+                    catch { value = Utils.PtrToObject(dvalue); }
+                }
+                FillNewDimension(array, newArray, dimension, value);
+            }
+            return GCHandle.ToIntPtr(GCHandle.Alloc(newArray));
+        }
+        catch (Exception ex)
+        {
+            Logger.Error($"Failed to resize array dimension: {ex.Message}");
+            return IntPtr.Zero;
+        }
+    }
+
+    private static void CopyOverlap(System.Array source, System.Array target)
+    {
+        var indices = new int[source.Rank];
+        CopyOverlapRecursive(source, target, indices, 0);
+    }
+
+    private static void CopyOverlapRecursive(System.Array source, System.Array target,
+        int[] indices, int dimension)
+    {
+        if (dimension == source.Rank)
+        {
+            target.SetValue(source.GetValue(indices), indices);
+            return;
+        }
+        var count = Math.Min(source.GetLength(dimension), target.GetLength(dimension));
+        for (var i = 0; i < count; i++)
+        {
+            indices[dimension] = i;
+            CopyOverlapRecursive(source, target, indices, dimension + 1);
+        }
+    }
+
+    private static void FillNewDimension(System.Array source, System.Array target,
+        int dimension, object? value)
+    {
+        var indices = new int[target.Rank];
+        FillNewRecursive(source, target, dimension, value, indices, 0);
+    }
+
+    private static void FillNewRecursive(System.Array source, System.Array target,
+        int expandedDimension, object? value, int[] indices, int current)
+    {
+        if (current == target.Rank)
+        {
+            if (indices[expandedDimension] >= source.GetLength(expandedDimension))
+                target.SetValue(value, indices);
+            return;
+        }
+        for (var i = 0; i < target.GetLength(current); i++)
+        {
+            indices[current] = i;
+            FillNewRecursive(source, target, expandedDimension, value, indices, current + 1);
+        }
+    }
+
     // ==================== 辅助方法：多维索引转换 ====================
 
     // 将一维索引转换为多维索引（行主序，C语言风格）

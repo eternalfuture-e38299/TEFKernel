@@ -272,12 +272,7 @@ bool patchlib_method_invoke_args(patch_handle_t method, patch_handle_t instance,
         return false;
     }
 
-    ffi_abi abi = FFI_DEFAULT_ABI;
-#if defined(__aarch64__)
-    abi = FFI_SYSV;
-#elif defined(__arm__)
-    abi = FFI_SYSV;
-#endif
+    const ffi_abi abi = FFI_SYSV;
 
     ffi_cif cif;
     ffi_status status = ffi_prep_cif(&cif, abi,

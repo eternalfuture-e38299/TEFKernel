@@ -364,7 +364,6 @@ API_EXPORT const tpf_plugin_ops_t* API_CALL tpf_create_plugin(void) {
 
 ```text
 libplugin.android.arm64.so
-libplugin.android.arm.so
 libplugin.linux.x64.so
 libplugin.linux.x86.so
 plugin.windows.x64.dll

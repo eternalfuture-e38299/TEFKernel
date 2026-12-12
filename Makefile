@@ -8,8 +8,7 @@ PRESETS = \
     windows-x86-debug windows-x86-release \
     macos-x86_64-debug macos-x86_64-release \
     macos-arm64-debug macos-arm64-release \
-    android-arm64-debug android-arm64-release \
-    android-arm32-debug android-arm32-release
+    android-arm64-debug android-arm64-release
 
 # 按类型分组
 RELEASE_PRESETS = $(filter %-release,$(PRESETS))
@@ -35,7 +34,6 @@ macos-debug: $(filter macos-%-debug,$(PRESETS))
 x86_64: $(filter %-x86_64-%,$(PRESETS))
 arm64: $(filter %-arm64-%,$(PRESETS))
 x86: $(filter %-x86-%,$(PRESETS))
-arm32: $(filter %-arm32-%,$(PRESETS))
 
 # 编译所有
 all: $(PRESETS)
@@ -101,7 +99,6 @@ help:
 	@echo "  x86_64                  - Build all x86_64 configurations"
 	@echo "  x86                     - Build all x86 configurations"
 	@echo "  arm64                   - Build all ARM64 configurations"
-	@echo "  arm32                   - Build all ARM32 configurations"
 	@echo "  parallel                - Build all configurations in parallel"
 	@echo "  clean                   - Remove all build directories"
 	@echo ""

@@ -24,9 +24,11 @@
 #include "internal/log.h"
 
 #include "patchlib/field.h"
+#include "patchlib/il2cpp_api.h"
 #include "patchlib/method.h"
 #include "patchlib/property.h"
 #include "patchlib/struct/array.h"
+#include "patchlib/struct/list.h"
 #include "terraria/content/item_manager.h"
 
 static tefstd_vector_t g_recipe_callback;
@@ -86,6 +88,14 @@ static patch_handle_t num_available_f = PATCH_NULL; /* Main.numAvailableRecipes 
  * LocalUserGameState），没有同名字段；这里同时保留字段与属性两条路径。 */
 static patch_handle_t m_get_num_available = PATCH_NULL;
 static patch_handle_t m_set_num_available = PATCH_NULL;
+
+/* 合成过滤器（点击工作台后的按台筛选，PE 独有）与变体刷新补扫。 */
+static patch_handle_t required_tile_f = PATCH_NULL;    /* Recipe.requiredTile (int) */
+static patch_handle_t need_water_f = PATCH_NULL;       /* Recipe.needWater (bool) */
+static patch_handle_t need_honey_f = PATCH_NULL;       /* Recipe.needHoney (bool) */
+static patch_handle_t need_lava_f = PATCH_NULL;        /* Recipe.needLava (bool) */
+static patch_handle_t m_get_allowed_tiles = PATCH_NULL;/* Recipe.AllowedRequiredTileIdsForFilter */
+static patch_handle_t m_refresh = PATCH_NULL;          /* Item.Refresh() */
 
 static int g_vanilla_max_recipes = 3700;
 static int g_old_focus_recipe = 0;
@@ -223,6 +233,64 @@ static void write_num_available_recipes(int value) {
     }
 }
 
+/* 手机版点击工作台会设置 Recipe.AllowedRequiredTileIdsForFilter，之后合成
+ * 列表只显示「以该工作台为合成台」的配方。原版 FindRecipes 在编译期循环里
+ * 套了这道过滤，补扫必须照做，否则选台后 Mod 配方会无视筛选全部涌入。
+ * 语义对齐 PC 版 NewCraftingUI.CraftStationRecipeFilter.Accepts：
+ *   完全不需要台/液体 → 放行；requiredTile >= 0 → 必须在允许清单内；
+ *   只需液体（无台） → 拒绝。允许清单为 null/空 = 未启用筛选，全放行。 */
+static bool crafting_filter_allows(patch_handle_t recipe) {
+    if (!patchlib_is_valid(m_get_allowed_tiles) ||
+        !patchlib_is_valid(required_tile_f) || !patchlib_is_valid(recipe))
+        return true;    /* 无法判定时不过滤，保持旧行为 */
+
+    patch_handle_t list = invoke_object_static(m_get_allowed_tiles);
+    if (!patchlib_is_valid(list))
+        return true;
+
+    bool allowed = true;
+    patch_handle_t items = patchlib_list_get_array(list);
+    patch_handle_t size_field = patchlib_type_get_field(
+            il2cpp_object_get_class(list), "_size");
+    int size = 0;
+    if (patchlib_is_valid(size_field)) {
+        patchlib_field_get_value(size_field, list, &size);
+        patchlib_free(size_field);
+    }
+    if (!patchlib_is_valid(items) || size <= 0) {
+        /* 清单为空：未启用筛选。 */
+        if (patchlib_is_valid(items)) patchlib_free(items);
+        patchlib_free(list);
+        return true;
+    }
+
+    int tile = -1;
+    patchlib_field_get_value(required_tile_f, recipe, &tile);
+    if (tile < 0) {
+        bool water = false, honey = false, lava = false;
+        if (patchlib_is_valid(need_water_f))
+            patchlib_field_get_value(need_water_f, recipe, &water);
+        if (patchlib_is_valid(need_honey_f))
+            patchlib_field_get_value(need_honey_f, recipe, &honey);
+        if (patchlib_is_valid(need_lava_f))
+            patchlib_field_get_value(need_lava_f, recipe, &lava);
+        allowed = !water && !honey && !lava;
+    } else {
+        allowed = false;
+        for (int i = 0; i < size; ++i) {
+            int allowed_tile = 0;
+            if (patchlib_array_at(items, (size_t) i, &allowed_tile) &&
+                allowed_tile == tile) {
+                allowed = true;
+                break;
+            }
+        }
+    }
+    if (patchlib_is_valid(items)) patchlib_free(items);
+    patchlib_free(list);
+    return allowed;
+}
+
 /* 手机端 availableRecipe / availableRecipeY 长度都是 maxRecipes(3700)，
  * 超过 3700 个可选配方时要在原版扫描前先撑大，否则 AddToAvailableRecipes
  * 和后面的 UI 重排会越界。 */
@@ -337,7 +405,8 @@ static void find_recipes_postfix(patch_handle_t this, void **args, void *result,
                 break;
 
             void *recipe_args[2] = {&player, &recipe};
-            bool ok = invoke_bool_static(m_meets_tile, recipe_args) &&
+            bool ok = crafting_filter_allows(recipe) &&
+                      invoke_bool_static(m_meets_tile, recipe_args) &&
                       invoke_bool_static(m_meets_env, recipe_args);
             if (ok) {
                 void *recipe_only[1] = {&recipe};
@@ -367,6 +436,83 @@ static void find_recipes_postfix(patch_handle_t this, void **args, void *result,
     patchlib_method_invoke_args(m_refocus, PATCH_NULL, NULL, refocus_args);
 
     patchlib_free(player);
+}
+
+/* 手机版 UpdateItemVariants 的循环上限编译成 const maxRecipes(3700)，超出
+ * 部分的 createItem / requiredItem 不会 Refresh，物品变体名不刷新。
+ * 在原版遍历后补做 [maxRecipes, numRecipes)。 */
+static void update_item_variants_postfix(patch_handle_t this, void **args,
+                                         void *result,
+                                         const patch_method_signature_t *sig_info) {
+    (void) this;
+    (void) args;
+    (void) result;
+    (void) sig_info;
+    if (!patchlib_is_valid(m_refresh) || !patchlib_is_valid(create_item_f) ||
+        !patchlib_is_valid(required_item_f) || !patchlib_is_valid(recipe_f))
+        return;
+    int total = 0;
+    if (patchlib_is_valid(num_recipes_f))
+        patchlib_field_get_value(num_recipes_f, PATCH_NULL, &total);
+    if (total <= g_vanilla_max_recipes)
+        return;
+
+    patch_handle_t recipes = PATCH_NULL;
+    patchlib_field_get_value(recipe_f, PATCH_NULL, &recipes);
+    if (!patchlib_is_valid(recipes))
+        return;
+    const size_t count = patchlib_array_length(recipes);
+    for (size_t i = (size_t) g_vanilla_max_recipes;
+         i < (size_t) total && i < count; ++i) {
+        patch_handle_t recipe = PATCH_NULL;
+        if (!patchlib_array_at(recipes, i, &recipe) ||
+            !patchlib_is_valid(recipe))
+            continue;
+        patch_handle_t create_item = PATCH_NULL;
+        patchlib_field_get_value(create_item_f, recipe, &create_item);
+        if (patchlib_is_valid(create_item)) {
+            patchlib_method_invoke_args(m_refresh, create_item, NULL, NULL);
+            patchlib_free(create_item);
+        }
+        patch_handle_t required = PATCH_NULL;
+        patchlib_field_get_value(required_item_f, recipe, &required);
+        if (patchlib_is_valid(required)) {
+            const size_t n = patchlib_array_length(required);
+            for (size_t j = 0; j < n; ++j) {
+                patch_handle_t item = PATCH_NULL;
+                if (patchlib_array_at(required, j, &item) &&
+                    patchlib_is_valid(item)) {
+                    patchlib_method_invoke_args(m_refresh, item, NULL, NULL);
+                    patchlib_free(item);
+                }
+            }
+            patchlib_free(required);
+        }
+        patchlib_free(recipe);
+    }
+    patchlib_free(recipes);
+}
+
+/* 手机版 ClearAvailableRecipes 只清 [0, maxRecipes)。内核把 availableRecipe
+ * 撑到 numRecipes 后尾部残留旧配方下标，聚焦/重排会读到脏数据；
+ * 原版清空后把尾部一并清零。 */
+static void clear_available_recipes_postfix(patch_handle_t this, void **args,
+                                            void *result,
+                                            const patch_method_signature_t *sig_info) {
+    (void) this;
+    (void) args;
+    (void) result;
+    (void) sig_info;
+    if (!patchlib_is_valid(m_get_available_recipe))
+        return;
+    patch_handle_t available = invoke_object_static(m_get_available_recipe);
+    if (!patchlib_is_valid(available))
+        return;
+    const size_t len = patchlib_array_length(available);
+    int zero = 0;
+    for (size_t i = (size_t) g_vanilla_max_recipes; i < len; ++i)
+        patchlib_array_set(available, i, &zero);
+    patchlib_free(available);
 }
 
 /* CollectGuideRecipes 前置：把 availableRecipe / availableRecipeY 按总配方数
@@ -654,6 +800,47 @@ void terraria_recipe_manager_init() {
         TEKLOG_INFO("recipe: hooked Recipe.CollectGuideRecipes");
     } else {
         TEKLOG_WARN("recipe: mobile guide >maxRecipes scan unavailable");
+    }
+
+    /* 合成过滤器与变体刷新补扫（解析失败只跳过对应功能，不影响原版）。 */
+    required_tile_f = patchlib_type_get_field(recipe_cls, "requiredTile");
+    need_water_f = patchlib_type_get_field(recipe_cls, "needWater");
+    need_honey_f = patchlib_type_get_field(recipe_cls, "needHoney");
+    need_lava_f = patchlib_type_get_field(recipe_cls, "needLava");
+    {
+        patch_handle_t allowed_prop = patchlib_type_get_property(
+                recipe_cls, "AllowedRequiredTileIdsForFilter");
+        if (patchlib_is_valid(allowed_prop)) {
+            m_get_allowed_tiles =
+                    patchlib_property_get_get_method(allowed_prop);
+            patchlib_free(allowed_prop);
+        }
+    }
+    m_refresh = patchlib_type_get_method_by_param_count(item_class, "Refresh", 0);
+    {
+        patch_handle_t update_variants = patchlib_type_get_method_by_param_count(
+                recipe_cls, "UpdateItemVariants", 0);
+        if (patchlib_is_valid(update_variants) &&
+            patchlib_is_valid(m_refresh) &&
+            patchlib_is_valid(create_item_f) &&
+            patchlib_is_valid(required_item_f) &&
+            patchlib_is_valid(recipe_f)) {
+            patchlib_install_prepost_hook(update_variants, NULL,
+                                          update_item_variants_postfix);
+            TEKLOG_INFO("recipe: hooked Recipe.UpdateItemVariants");
+        } else {
+            TEKLOG_WARN("recipe: mobile UpdateItemVariants 补扫不可用");
+        }
+    }
+    {
+        patch_handle_t clear_avail = patchlib_type_get_method_by_param_count(
+                recipe_cls, "ClearAvailableRecipes", 0);
+        if (patchlib_is_valid(clear_avail) &&
+            patchlib_is_valid(m_get_available_recipe)) {
+            patchlib_install_prepost_hook(clear_avail, NULL,
+                                          clear_available_recipes_postfix);
+            TEKLOG_INFO("recipe: hooked Recipe.ClearAvailableRecipes");
+        }
     }
 #endif
 

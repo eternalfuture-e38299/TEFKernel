@@ -611,7 +611,6 @@ Working Directory/
 
 ```text
 libloader.android.arm64.so
-libloader.android.arm.so
 libloader.linux.x64.so
 libloader.linux.x86.so
 loader.windows.x64.dll

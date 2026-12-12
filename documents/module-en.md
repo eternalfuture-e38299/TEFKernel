@@ -458,7 +458,6 @@ Working Directory/
 
 ```text
 libmodule.android.arm64.so
-libmodule.android.arm.so
 libmodule.linux.x64.so
 libmodule.linux.x86.so
 module.windows.x64.dll

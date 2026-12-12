@@ -911,9 +911,9 @@ void terraria_buff_manager_init_texture2d(void) {
  */
 static patch_handle_t expand_lang_cache(patch_handle_t field,
                                         patch_handle_t element_type,
-                                        int base, int extra) {
+                                        size_t required) {
     (void) element_type;
-    if (field == PATCH_NULL || extra <= 0)
+    if (field == PATCH_NULL || required == 0)
         return PATCH_NULL;
 
     patch_handle_t old_arr = PATCH_NULL;
@@ -922,7 +922,7 @@ static patch_handle_t expand_lang_cache(patch_handle_t field,
         return PATCH_NULL;
 
     const size_t old_len = patchlib_array_length(old_arr);
-    const size_t new_len = (size_t) base + (size_t) extra;
+    const size_t new_len = required;
     if (new_len <= old_len) {
         /* 已经够大，不重复扩容；句柄仍由字段持有，调用方别 free */
         return old_arr;
@@ -943,10 +943,25 @@ static patch_handle_t expand_lang_cache(patch_handle_t field,
 
 void terraria_buff_manager_init_localized_text(void) {
     TEKLOG_INFO("buff l10n: enter");
-    const int base = terraria_buff_id_get_count();
     const int custom_count = (int) tefstd_vector_size(&g_terraria_buff_registry);
     if (custom_count <= 0)
         return;
+
+    /* 不能再用 BuffID.Count 当 base：
+     * PC 端 BuffID.Count 会被 raise_count() 抬到 base+custom，
+     * 之后再刷新语言时 base 已经包含自定义 id，按 base + i 写会整体错位，
+     * 原位置会留下原版 FillNameCacheArray 写进来的 "BuffDescription.Count"。
+     * 直接按注册时分配的 runtime_id 写，天然幂等。 */
+    int max_id = -1;
+    for (int i = 0; i < custom_count; ++i) {
+        terraria_buff_handle_t **pp =
+                tefstd_vector_at(&g_terraria_buff_registry, (size_t) i);
+        if (pp && *pp && (*pp)->runtime_id > max_id)
+            max_id = (*pp)->runtime_id;
+    }
+    if (max_id < 0)
+        return;
+    const size_t required = (size_t) max_id + 1;
 
     /* 1. 拿 LocalizedText 类型句柄 */
     patch_handle_t localized_text_cls =
@@ -975,15 +990,15 @@ void terraria_buff_manager_init_localized_text(void) {
                     "name_len=%zu desc_len=%zu target=%d",
                     patchlib_is_valid(f_buff_name_cache) ? 1 : 0,
                     patchlib_is_valid(f_buff_description_cache) ? 1 : 0,
-                    name_len, desc_len, base + custom_count);
+                    name_len, desc_len, (int) required);
     }
 
     /* 2. 扩容两个缓存数组 */
     patch_handle_t name_cache = expand_lang_cache(
-            f_buff_name_cache, localized_text_cls, base, custom_count);
+            f_buff_name_cache, localized_text_cls, required);
     TEKLOG_INFO("buff l10n: name_cache=%d", patchlib_is_valid(name_cache) ? 1 : 0);
     patch_handle_t desc_cache = expand_lang_cache(
-            f_buff_description_cache, localized_text_cls, base, custom_count);
+            f_buff_description_cache, localized_text_cls, required);
     TEKLOG_INFO("buff l10n: desc_cache=%d", patchlib_is_valid(desc_cache) ? 1 : 0);
 
     if (name_cache == PATCH_NULL && desc_cache == PATCH_NULL) {
@@ -1000,7 +1015,9 @@ void terraria_buff_manager_init_localized_text(void) {
         if (!pp || !*pp)
             continue;
         terraria_buff_handle_t *current = *pp;
-        const int target_index = base + i;
+        const int target_index = current->runtime_id;
+        if (target_index < 0)
+            continue;
 
         /* ---- name ---- */
         if (name_cache != PATCH_NULL) {
@@ -1017,19 +1034,23 @@ void terraria_buff_manager_init_localized_text(void) {
             }
         }
 
-        /* ---- description ---- */
-        if (desc_cache != PATCH_NULL && current->has_desc &&
-            patchlib_is_valid(m_from_language_key)) {
+        /* ---- description ----
+         * 这里只用 terraria_language_manager_get_localized_text（C 字符串键），
+         * 不依赖 LocalizedText.FromLanguageKey。之前把 m_from_language_key
+         * 作为门禁，PC/PE 上解析不到时整段被跳过，描述就一直是原版的
+         * "BuffDescription.Count"。 */
+        if (desc_cache != PATCH_NULL && current->has_desc) {
             char *desc_key_buf = terraria_entity_make_key(TEF_ENTITY(current), "buff_tooltip");
             if (desc_key_buf) {
                 TEKLOG_INFO("buff l10n: get desc text %s", desc_key_buf);
-                patch_handle_t desc_key_str = patchlib_string_create(desc_key_buf);
-                patch_handle_t desc_lt = terraria_language_manager_get_localized_text(desc_key_str);
+                /* get_localized_text 要的是 C 字符串键名，不能把托管字符串句柄传进去
+                 * （否则查不到、desc_lt 无效，描述会停留在原版的 BuffDescription.Count） */
+                patch_handle_t desc_lt =
+                        terraria_language_manager_get_localized_text(desc_key_buf);
                 TEKLOG_INFO("buff l10n: desc text=%d", patchlib_is_valid(desc_lt) ? 1 : 0);
                 if (patchlib_is_valid(desc_lt))
                     patchlib_array_set(desc_cache, target_index, &desc_lt);
                 patchlib_free(desc_lt);
-                patchlib_free(desc_key_str);
                 free(desc_key_buf);
             }
         }
@@ -1040,7 +1061,7 @@ void terraria_buff_manager_init_localized_text(void) {
     if (desc_cache != PATCH_NULL) patchlib_free(desc_cache);
     patchlib_free(localized_text_cls);
 
-    TEKLOG_INFO("buff l10n: %d custom buffs localized (base=%d)", custom_count, base);
+    TEKLOG_INFO("buff l10n: %d custom buffs localized (cache=%zu)", custom_count, required);
 }
 
 /* 语言切换后由加载器调用：重新把 name / description 写进 Lang 缓存。

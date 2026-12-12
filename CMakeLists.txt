@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.28.3)
 set(IDE_ANDROID_MODE OFF)
 if(IDE_ANDROID_MODE)
     set(NDK_PATH "/home/eternalfuture/Android/Sdk/ndk/28.0.13004108" CACHE PATH "Android NDK path")
-    set(IDE_ANDROID_ABI "arm64-v8a" CACHE STRING "ABI for IDE indexing")
+    set(IDE_ANDROID_ABI "arm64-v8a")
     set(IDE_ANDROID_API "21" CACHE STRING "API level for IDE indexing")
 
     set(TOOLCHAIN "${NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64")
@@ -19,13 +19,8 @@ if(IDE_ANDROID_MODE)
 
     set(CMAKE_SYSROOT "${TOOLCHAIN}/sysroot")
 
-    if(IDE_ANDROID_ABI STREQUAL "arm64-v8a")
-        set(CMAKE_C_FLAGS_INIT   "--target=aarch64-linux-android${IDE_ANDROID_API}")
-        set(CMAKE_CXX_FLAGS_INIT "--target=aarch64-linux-android${IDE_ANDROID_API}")
-    elseif(IDE_ANDROID_ABI STREQUAL "armeabi-v7a")
-        set(CMAKE_C_FLAGS_INIT   "--target=armv7a-linux-androideabi${IDE_ANDROID_API}")
-        set(CMAKE_CXX_FLAGS_INIT "--target=armv7a-linux-androideabi${IDE_ANDROID_API}")
-    endif()
+    set(CMAKE_C_FLAGS_INIT   "--target=aarch64-linux-android${IDE_ANDROID_API}")
+    set(CMAKE_CXX_FLAGS_INIT "--target=aarch64-linux-android${IDE_ANDROID_API}")
 
     set(CMAKE_FIND_ROOT_PATH "${TOOLCHAIN}/sysroot")
     set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
@@ -42,6 +37,10 @@ if(IDE_ANDROID_MODE)
 endif()
 
 project(tefkernel C)
+
+if(ANDROID AND NOT ANDROID_ABI STREQUAL "arm64-v8a")
+    message(FATAL_ERROR "Android 仅支持 arm64-v8a")
+endif()
 
 set(CMAKE_C_STANDARD 17)
 
@@ -130,6 +129,7 @@ set(TERRARIA_SRC
         src/terraria/common/content/item_manager.c
         src/terraria/common/content/projectile_manager.c
         src/terraria/common/content/npc_manager.c
+        src/terraria/common/content/npc_town.c
         src/terraria/common/content/buff_manager.c
         src/terraria/common/content/tile_manager.c
         src/terraria/common/gui.c
@@ -139,6 +139,7 @@ set(TERRARIA_SRC
         src/terraria/common/save/tef_save_game_handles.c
         src/terraria/common/save/tef_player_save.c
         src/terraria/common/save/tef_world_save.c
+        src/terraria/common/save/tef_npc_save.c
         src/terraria/common/save/tef_tile_save.c
         src/terraria/common/content/audio_manager.c
         src/terraria/common/content/prefix_manager.c
@@ -350,13 +351,7 @@ endif()
 # ==================== 产物命名 ====================
 
 if (ANDROID)
-    if (ANDROID_ABI STREQUAL "arm64-v8a")
-        set(ARCH "arm64-v8a")
-    elseif (ANDROID_ABI STREQUAL "armeabi-v7a")
-        set(ARCH "armeabi-v7a")
-    else()
-        set(ARCH "${ANDROID_ABI}")
-    endif()
+    set(ARCH "arm64-v8a")
     set(SYSTEM_NAME "android")
 elseif (MINGW OR WIN32)
     if (CMAKE_C_COMPILER MATCHES "x86_64-w64-mingw32")

@@ -5,8 +5,10 @@
  * 同一个世界内作为「存档内索引」使用，读档时重新解析并重映射。
  *******************************************************************************/
 
+#include "internal/native_string.h"
 #include "internal/terraria/save/tef_tile_save.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -29,6 +31,16 @@
  * 箱子记录本身还在 Main.chest 里，这样物品不会丢；整块多格容器
  * 清掉后在原位放一个 2x2 原版箱子。 */
 #define TEF_TILE_PLACEHOLDER_CHEST 21
+#define TEF_TILE_SNAPSHOT_REVISION TEF_SAVE_TAG(TEF_SAVE_SEG_TILES, 0, 0x0101)
+#define TEF_TILE_SNAPSHOT_CELLS TEF_SAVE_TAG(TEF_SAVE_SEG_TILES, 0, 0x0102)
+#define TEF_TILE_SNAPSHOT_CELL TEF_SAVE_TAG(TEF_SAVE_SEG_TILES, 2, 1)
+
+/* 支持的平台均为小端。索引是同一存档三元键字典中的 saved_id。 */
+typedef struct {
+    uint16_t x, y, id, header;
+    int16_t frame_x, frame_y;
+} tef_saved_cell_t;
+_Static_assert(sizeof(tef_saved_cell_t) == 12, "tile snapshot cell size");
 
 typedef struct {
     int saved_id;
@@ -45,6 +57,8 @@ typedef struct {
     size_t count;
     size_t capacity;
     int max_saved_id;
+    uint8_t *cells;
+    uint32_t cells_len;
 } tef_tile_table_t;
 
 static void table_free(tef_tile_table_t *table) {
@@ -52,6 +66,7 @@ static void table_free(tef_tile_table_t *table) {
         return;
     }
     free(table->items);
+    free(table->cells);
     memset(table, 0, sizeof *table);
 }
 
@@ -248,8 +263,20 @@ static void table_add_parsed_object(tef_tile_table_t *table,
                     width, height);
 }
 
+static bool read_world_revision(const char *path, uint32_t *revision) {
+    FILE *file = fopen(path, "rb");
+    if (!file) return false;
+    unsigned char magic[8];
+    const bool ok = fseek(file, 4, SEEK_SET) == 0 &&
+            fread(magic, 1, sizeof magic, file) == sizeof magic &&
+            memcmp(magic, "relogic\x02", sizeof magic) == 0 &&
+            fread(revision, sizeof *revision, 1, file) == 1;
+    fclose(file);
+    return ok;
+}
+
 /* 读取 <world>.tef 的 TILES 段；没有表/文件损坏时得到空表。 */
-static void load_tile_table(tef_tile_table_t *table) {
+static void load_tile_table(tef_tile_table_t *table, bool include_cells) {
     memset(table, 0, sizeof *table);
 
     char *wld = tef_world_save_base_path();
@@ -263,6 +290,8 @@ static void load_tile_table(tef_tile_table_t *table) {
         free(wld);
         return;
     }
+    uint32_t revision = 0;
+    const bool has_revision = read_world_revision(wld, &revision);
     free(wld);
 
     tef_save_file_t file;
@@ -283,7 +312,24 @@ static void load_tile_table(tef_tile_table_t *table) {
 
         tef_save_rd_t seg = tef_save_file_seg(&file, i);
         tef_save_tlv_t tlv;
+        tef_save_rd_t check = seg;
+        while (tef_save_rd_next(&check, &tlv)) {
+            if (tlv.tag == TEF_TILE_SNAPSHOT_REVISION &&
+                (!has_revision || tef_save_rd_u32(&tlv) != revision)) {
+                TEKLOG_WARN("tef_tile_save: world and tile snapshot revision differ");
+                tef_save_file_close(&file);
+                table_free(table);
+                return;
+            }
+        }
         while (tef_save_rd_next(&seg, &tlv)) {
+            if (include_cells && has_revision && tlv.tag == TEF_TILE_SNAPSHOT_CELLS && !table->cells && tlv.vlen) {
+                table->cells = malloc(tlv.vlen);
+                if (table->cells) {
+                    memcpy(table->cells, tlv.val, tlv.vlen);
+                    table->cells_len = tlv.vlen;
+                }
+            }
             if (tlv.tag != TEF_SAVE_TILES_ARRAY) {
                 continue;
             }
@@ -310,6 +356,48 @@ static void load_tile_table(tef_tile_table_t *table) {
     tef_save_file_close(&file);
     TEKLOG_DEBUG("tef_tile_save: %zu remap(s), max saved id %d",
                  table->count, table->max_saved_id);
+}
+
+static void tile_world_size(patch_handle_t main, int *width, int *height) {
+    patch_handle_t x = patchlib_type_get_field(main, "maxTilesX");
+    patch_handle_t y = patchlib_type_get_field(main, "maxTilesY");
+    if (patchlib_is_valid(x)) patchlib_field_get_value(x, PATCH_NULL, width);
+    if (patchlib_is_valid(y)) patchlib_field_get_value(y, PATCH_NULL, height);
+    patchlib_free(x);
+    patchlib_free(y);
+}
+
+static void write_tile_snapshot(tef_save_wbuf_t *seg) {
+    patch_handle_t main = patchlib_type_get_type("Terraria", "Main");
+    if (!patchlib_is_valid(main)) return;
+    uint32_t revision = 0;
+    int width = 0, height = 0;
+    tile_world_size(main, &width, &height);
+    const bool ready = tef_world_save_current_revision(&revision);
+    patchlib_free(main);
+    if (!ready || width <= 0 || height <= 0 || width > UINT16_MAX || height > UINT16_MAX)
+        return;
+
+    tef_save_wb_tlv_u32(seg, TEF_TILE_SNAPSHOT_REVISION, revision);
+    const size_t cells = tef_save_wb_begin(seg, TEF_SAVE_T_OBJECT, TEF_TILE_SNAPSHOT_CELLS);
+    const int vanilla = terraria_tile_id_get_count();
+    const int total = terraria_tile_id_get_total_count();
+    for (int row = 0; row < height && seg->ok; ++row) {
+        for (int col = 0; col < width && seg->ok; ++col) {
+            bool active = false;
+            tef_saved_cell_t cell = {.x = (uint16_t)col, .y = (uint16_t)row};
+            if (!terraria_tile_manager_read_cell_state(col, row, &cell.id, &active,
+                        &cell.frame_x, &cell.frame_y, &cell.header) ||
+                !active || cell.id < vanilla || cell.id >= total)
+                continue;
+            const terraria_tile_handle_t *tile = terraria_tile_manager_get_tile(cell.id);
+            if (!tile || !identity_present(tile->parent_modloader_id, tile->parent_id,
+                                           tile->internal_name))
+                continue;
+            tef_save_wb_tlv_blob(seg, TEF_TILE_SNAPSHOT_CELL, &cell, sizeof cell);
+        }
+    }
+    tef_save_wb_end(seg, cells);
 }
 
 /* ================================================================
@@ -364,6 +452,7 @@ void tef_tile_save_write_seg(tef_save_wbuf_t *seg) {
     }
 
     tef_save_wb_end_array(seg, arr);
+    if (count != 0) write_tile_snapshot(seg);
     TEKLOG_DEBUG("tef_tile_save: wrote %zu custom tile identity entry(s)",
                  count);
 }
@@ -570,7 +659,7 @@ void tef_tile_save_fill_importance(patch_handle_t importance, int required) {
     if (!patchlib_is_valid(importance) || required <= 0)
         return;
     tef_tile_table_t table;
-    load_tile_table(&table);
+    load_tile_table(&table, false);
     if (table.count == 0) {
         table_free(&table);
         return;
@@ -600,7 +689,7 @@ int tef_tile_save_required_tile_count(void) {
     }
 
     tef_tile_table_t table;
-    load_tile_table(&table);
+    load_tile_table(&table, false);
     if (table.max_saved_id + 1 > required) {
         required = table.max_saved_id + 1;
     }
@@ -746,9 +835,60 @@ static int sanitize_missing_containers(tef_tile_table_t *table) {
     return changed;
 }
 
+static void restore_tile_snapshot(tef_tile_table_t *table) {
+    if (!table->cells) return;
+    patch_handle_t main = patchlib_type_get_type("Terraria", "Main");
+    if (!patchlib_is_valid(main)) return;
+    int width = 0, height = 0;
+    tile_world_size(main, &width, &height);
+    patchlib_free(main);
+
+    tef_save_rd_t reader = {.base = table->cells, .len = table->cells_len};
+    tef_save_tlv_t record;
+    unsigned restored = 0;
+    while (tef_save_rd_next(&reader, &record)) {
+        if (record.tag != TEF_TILE_SNAPSHOT_CELL || record.vlen != sizeof(tef_saved_cell_t))
+            continue;
+        tef_saved_cell_t cell;
+        memcpy(&cell, record.val, sizeof cell);
+        const tef_tile_remap_t *entry = table_find_by_saved_id(table, cell.id);
+        if (cell.x >= width || cell.y >= height || !entry || entry->missing || entry->current_id <= 0 ||
+            entry->current_id > UINT16_MAX)
+            continue;
+        /* 先恢复所有格，再重算普通方块的连边。 */
+        if (terraria_tile_manager_restore_cell(cell.x, cell.y,
+                (uint16_t)entry->current_id, cell.frame_x, cell.frame_y, cell.header))
+            ++restored;
+    }
+    patch_handle_t worldgen = patchlib_type_get_type("Terraria", "WorldGen");
+    patch_handle_t frame = patchlib_is_valid(worldgen)
+            ? patchlib_type_get_method_by_param_count(worldgen, "SquareTileFrame", 3)
+            : PATCH_NULL;
+    if (restored && patchlib_is_valid(frame)) {
+        reader.off = 0;
+        while (tef_save_rd_next(&reader, &record)) {
+            if (record.tag != TEF_TILE_SNAPSHOT_CELL || record.vlen != sizeof(tef_saved_cell_t))
+                continue;
+            tef_saved_cell_t cell;
+            memcpy(&cell, record.val, sizeof cell);
+            const tef_tile_remap_t *entry = table_find_by_saved_id(table, cell.id);
+            if (!entry || entry->missing || entry->important ||
+                cell.x < 1 || cell.y < 1 || cell.x >= width - 1 || cell.y >= height - 1)
+                continue;
+            int x = cell.x, y = cell.y;
+            bool reset = true;
+            void *args[] = {&x, &y, &reset};
+            patchlib_method_invoke_args(frame, PATCH_NULL, NULL, args);
+        }
+    }
+    patchlib_free(frame);
+    patchlib_free(worldgen);
+    TEKLOG_INFO("tef_tile_save: restored %u custom tiles from coordinates", restored);
+}
+
 void tef_tile_save_apply_to_world(void) {
     tef_tile_table_t table;
-    load_tile_table(&table);
+    load_tile_table(&table, true);
 
     TEKLOG_DEBUG("tef_tile_save: LoadChests postfix, %zu remap(s), "
                  "max saved id %d",
@@ -785,6 +925,7 @@ void tef_tile_save_apply_to_world(void) {
     TEKLOG_INFO("tef_tile_save: remapped %d world tile(s) (%zu mapping(s))",
                 changed, table.count);
 
+    restore_tile_snapshot(&table);
     free(map);
     table_free(&table);
 }
@@ -968,7 +1109,7 @@ static void log_managed_exception(const char *tag, patch_handle_t exception) {
     patch_handle_t text_handle = PATCH_NULL;
     patchlib_method_invoke_args(to_string, exception, &text_handle, NULL);
     if (patchlib_is_valid(text_handle)) {
-        char *text = patchlib_string_cstr(text_handle);
+        char *text = tef_native_string_copy(text_handle);
         if (text) {
             TEKLOG_ERROR("%s: %s", tag, text);
             free(text);

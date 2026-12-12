@@ -137,6 +137,17 @@ DEFINE_FUNCTION(bool, patchlib_array_copy, patch_handle_t dest, patch_handle_t s
  */
 DEFINE_FUNCTION(patch_handle_t, patchlib_array_resize, patch_handle_t src, size_t nsize, void* dvalue);
 
+/**
+ * @brief 扩容多维数组的指定维度
+ * @param src 数组
+ * @param dimension 维度下标（从 0 开始）
+ * @param nsize 指定维度的新长度
+ * @param dvalue 新元素默认值
+ * @note 当前 Android 实现仅适用于二维数组，三维及以上数组不适用。
+ */
+DEFINE_FUNCTION(patch_handle_t, patchlib_array_resize_dimension,
+                patch_handle_t src, size_t dimension, size_t nsize, void* dvalue);
+
 #ifdef __cplusplus
 }
 #endif
