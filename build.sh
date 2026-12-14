@@ -202,11 +202,38 @@ if ((BUILD_LOADER_NET)); then
         copy_required "$output/tefloader.pdb" "$NET_STAGE/$framework/"
     done
 
+    # Windows x64 兼容副本用的是 .NET 10（TEFManager 的 windows-x64 流程）。
+    # EnableWindowsTargeting 允许在 Linux/macOS 构建机上 publish。
+    info "Building tefloader .NET 10 (Windows x64)"
+    net10_dir="$NET_STAGE/net10.0-windows"
+    mkdir -p "$net10_dir"
+    dotnet publish "$ROOT/tefloader/net/tefloader.csproj" -c Release \
+        -f net10.0-windows -p:BuildWindowsX64=true -p:EnableWindowsTargeting=true \
+        -o "$net10_dir"
+    [[ -s "$net10_dir/tefloader.dll" ]] || \
+        die "missing .NET 10 tefloader output: $net10_dir/tefloader.dll"
+
+    # TEFManager 安装 x64 副本时按 nuget-dlls.sha256 从 NuGet 下载第三方 DLL，
+    # 包里只保留 tefloader 本体、依赖清单和哈希表。
+    if command -v sha256sum >/dev/null 2>&1; then
+        hash_cmd=(sha256sum)
+    else
+        hash_cmd=(shasum -a 256)
+    fi
+    : > "$net10_dir/nuget-dlls.sha256"
+    while IFS= read -r -d '' dll; do
+        name="$(basename "$dll")"
+        [[ "$name" == "tefloader.dll" ]] && continue
+        hash="$("${hash_cmd[@]}" "$dll" | awk '{print toupper($1)}')"
+        printf '%s %s\n' "$hash" "$name" >> "$net10_dir/nuget-dlls.sha256"
+        rm -f "$dll"
+    done < <(find "$net10_dir" -maxdepth 1 -type f -name '*.dll' -print0)
+
     rm -f "$DIST/tefloader.zip"
     info "Packaging tefloader.zip"
     (
         cd "$NET_STAGE"
-        zip -9 -q -r "$DIST/tefloader.zip" net452 net472
+        zip -9 -q -r "$DIST/tefloader.zip" net452 net472 net10.0-windows
     )
     [[ -s "$DIST/tefloader.zip" ]] || die "failed to create tefloader.zip"
 fi

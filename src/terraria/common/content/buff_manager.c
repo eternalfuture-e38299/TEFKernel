@@ -49,6 +49,18 @@ static patch_handle_t f_player_buff_time = PATCH_NULL;
 static patch_handle_t f_player_buff_immune = PATCH_NULL;
 static patch_hook_id_t h_player_update = PATCH_HOOK_INVALID_ID;
 static patch_handle_t f_player_who_am_i = PATCH_NULL; /* Player.whoAmI */
+static patch_handle_t f_player_hostile = PATCH_NULL;   /* Player.hostile */
+static patch_handle_t f_main_net_mode = PATCH_NULL;    /* Main.netMode */
+static patch_handle_t f_main_my_player = PATCH_NULL;   /* Main.myPlayer */
+static patch_handle_t f_main_players = PATCH_NULL;     /* Main.player */
+
+/* 原版 Player.Update 每帧把 buffImmune[0..BuffID.Count) 清零；BuffID.Count
+ * 被抬到 401+自定义，于是自定义槽也会被清。在 Update 前暂存自定义免疫位，
+ * 在 UpdateBuffs（清零之后）恢复。 */
+#define BUFF_IMMUNE_MAX 128
+static uint64_t g_immune_save[256][2];
+static bool g_immune_save_valid[256];
+static patch_handle_t m_net_send_data = PATCH_NULL;    /* NetMessage.SendData(11) */
 static bool g_ids_assigned = false;
 
 /* Lang._buffNameCache / _buffDescriptionCache（定长 BuffID.Count） */
@@ -79,6 +91,89 @@ static int player_who(patch_handle_t player) {
 
 static active_buff_t g_active[BUFF_ACTIVE_MAX];
 static int g_active_count;
+
+static void buff_ensure_player_immune(patch_handle_t player);
+
+/* Main 上的静态 int 字段（netMode / myPlayer），按需解析并缓存。 */
+static int main_int_field(patch_handle_t *cache, const char *name) {
+    if (!patchlib_is_valid(*cache)) {
+        patch_handle_t cls = patchlib_type_get_type("Terraria", "Main");
+        if (!patchlib_is_valid(cls)) return 0;
+        *cache = patchlib_type_get_field(cls, name);
+        patchlib_free(cls);
+    }
+    int value = 0;
+    if (patchlib_is_valid(*cache))
+        patchlib_field_get_value(*cache, PATCH_NULL, &value);
+    return value;
+}
+
+/* Main 上的静态引用字段（player 数组），按需解析并缓存。 */
+static patch_handle_t main_object_field(patch_handle_t *cache, const char *name) {
+    if (!patchlib_is_valid(*cache)) {
+        patch_handle_t cls = patchlib_type_get_type("Terraria", "Main");
+        if (!patchlib_is_valid(cls)) return PATCH_NULL;
+        *cache = patchlib_type_get_field(cls, name);
+        patchlib_free(cls);
+    }
+    patch_handle_t value = PATCH_NULL;
+    if (patchlib_is_valid(*cache))
+        patchlib_field_get_value(*cache, PATCH_NULL, &value);
+    return value;
+}
+
+static bool player_is_hostile(patch_handle_t player) {
+    if (player == PATCH_NULL) return false;
+    if (!patchlib_is_valid(f_player_hostile)) {
+        patch_handle_t cls = patchlib_type_get_type("Terraria", "Player");
+        if (!patchlib_is_valid(cls)) return false;
+        f_player_hostile = patchlib_type_get_field(cls, "hostile");
+        patchlib_free(cls);
+    }
+    bool hostile = false;
+    if (patchlib_is_valid(f_player_hostile))
+        patchlib_field_get_value(f_player_hostile, player, &hostile);
+    return hostile;
+}
+
+/* 原版消息包：50（PlayerBuffs，number=玩家）、55（PvP 单目标 Buff，
+ * number=玩家 / number2=类型 / number3=帧数）。 */
+static void buff_net_send(int msg_type, int number, int n2_value, int n3_value) {
+    if (!patchlib_is_valid(m_net_send_data)) {
+        patch_handle_t cls = patchlib_type_get_type("Terraria", "NetMessage");
+        if (!patchlib_is_valid(cls)) return;
+        m_net_send_data = patchlib_type_get_method_by_param_count(cls, "SendData", 11);
+        patchlib_free(cls);
+    }
+    if (!patchlib_is_valid(m_net_send_data)) {
+        TEKLOG_WARN("buff net: NetMessage.SendData(11) 未解析，消息 %d 未发送", msg_type);
+        return;
+    }
+    int remote = -1, ignore = -1;
+    patch_handle_t text = PATCH_NULL;
+    int number_arg = number;
+    float n2 = (float) n2_value, n3 = (float) n3_value, n4 = 0.0f;
+    int n5 = 0, n6 = 0, n7 = 0;
+    void *args[11] = {&msg_type, &remote, &ignore, &text, &number_arg,
+                      &n2, &n3, &n4, &n5, &n6, &n7};
+    patchlib_method_invoke_args(m_net_send_data, PATCH_NULL, NULL, args);
+}
+
+/* 读 Player.buffImmune[id]；玩家实例可能是新创建的，先确保已扩容。 */
+static bool buff_is_immune(patch_handle_t player, const int runtime_id) {
+    if (player == PATCH_NULL || runtime_id < 0 ||
+        !patchlib_is_valid(f_player_buff_immune))
+        return false;
+    buff_ensure_player_immune(player);
+    patch_handle_t immune = PATCH_NULL;
+    patchlib_field_get_value(f_player_buff_immune, player, &immune);
+    bool result = false;
+    if (patchlib_is_valid(immune) &&
+        (size_t) runtime_id < patchlib_array_length(immune))
+        patchlib_array_at(immune, (size_t) runtime_id, &result);
+    patchlib_free(immune);
+    return result;
+}
 
 /* ------------------------------------------------------------------ */
 /* 注册表                                                              */
@@ -469,6 +564,8 @@ static void buff_apply_flags(void) {
     patch_handle_t vanity_pet = buff_main_bool_array(main_cls, "vanityPet");
     patch_handle_t no_time =
             buff_main_bool_array(main_cls, "buffNoTimeDisplay");
+    patch_handle_t persistent =
+            buff_main_bool_array(main_cls, "persistentBuff");
 
     const size_t count = tefstd_vector_size(&g_terraria_buff_registry);
     for (size_t i = 0; i < count; ++i) {
@@ -494,8 +591,12 @@ static void buff_apply_flags(void) {
         value = (*pp)->no_time_display;
         if (patchlib_is_valid(no_time))
             patchlib_array_set(no_time, id, &value);
+        value = (*pp)->persist_on_death;
+        if (patchlib_is_valid(persistent))
+            patchlib_array_set(persistent, id, &value);
     }
 
+    patchlib_free(persistent);
     patchlib_free(no_time);
     patchlib_free(vanity_pet);
     patchlib_free(light_pet);
@@ -579,11 +680,42 @@ static active_buff_t *find_active(patch_handle_t player, const int runtime_id) {
     return NULL;
 }
 
-int terraria_buff_manager_add(terraria_buff_handle_t *buff_handle, patch_handle_t player, const int time) {
+int terraria_buff_manager_add(terraria_buff_handle_t *buff_handle, patch_handle_t player,
+                              const int time) {
+    return terraria_buff_manager_add_ex(buff_handle, player, time, PATCH_NULL);
+}
+
+int terraria_buff_manager_add_ex(terraria_buff_handle_t *buff_handle, patch_handle_t player,
+                                 const int time, patch_handle_t source) {
     if (!buff_handle || buff_handle->runtime_id < 0 || player == PATCH_NULL || time <= 0)
         return -1;
     if (!patchlib_is_valid(f_player_buff_type) ||
         !patchlib_is_valid(f_player_buff_time))
+        return -1;
+
+    const int id = buff_handle->runtime_id;
+    if (buff_is_immune(player, id))
+        return -1;
+
+    const int who = player_who(player);
+    const int net_mode = main_int_field(&f_main_net_mode, "netMode");
+    const int my_player = main_int_field(&f_main_my_player, "myPlayer");
+
+    /* 客机不能本地改写远端玩家的 Buff：pvp Buff 按原版走消息 55，
+     * 其它 Buff 由服务端/对方客机同步，这里直接拒绝。 */
+    if (net_mode == 1 && who >= 0 && who != my_player) {
+        if (buff_handle->pvp) {
+            buff_net_send(55, who, id, time);
+            return time;
+        }
+        TEKLOG_DEBUG("buff: 远端玩家 %d 的 %s 由网络同步，忽略本地 add",
+                     who, buff_handle->internal_name);
+        return -1;
+    }
+
+    /* 服务端权威：带 source 的 PvP Buff 需要双方处于敌对状态（对齐消息 55 校验） */
+    if (net_mode == 2 && buff_handle->pvp && source != PATCH_NULL &&
+        (!player_is_hostile(source) || !player_is_hostile(player)))
         return -1;
 
     patch_handle_t types = PATCH_NULL;
@@ -596,15 +728,94 @@ int terraria_buff_manager_add(terraria_buff_handle_t *buff_handle, patch_handle_
         return -1;
     }
 
-    const int id = buff_handle->runtime_id;
     const size_t slots = patchlib_array_length(types);
     int existing = -1;
     int free_slot = -1;
+    int zero = 0;
+
+    /* 1. 同类顶替：group 相同的自定义 Buff 互斥，priority 大者留下。
+     *    已有更高优先级时本次施加失败；否则把低优先级的清掉。 */
+    if (buff_handle->group && buff_handle->group[0]) {
+        for (size_t i = 0; i < slots; ++i) {
+            int type = 0;
+            if (!patchlib_array_at(types, i, &type) || type <= 0 || type == id)
+                continue;
+            terraria_buff_handle_t *other = find_by_runtime_id(type);
+            if (!other || !other->group || !other->group[0] ||
+                strcmp(other->group, buff_handle->group) != 0)
+                continue;
+            if (other->priority > buff_handle->priority) {
+                TEKLOG_DEBUG("buff: %s (priority %d) 被 %s (priority %d) 拒绝",
+                             buff_handle->internal_name, buff_handle->priority,
+                             other->internal_name, other->priority);
+                patchlib_free(types);
+                patchlib_free(times);
+                return -1;
+            }
+        }
+        for (size_t i = 0; i < slots; ++i) {
+            int type = 0;
+            if (!patchlib_array_at(types, i, &type) || type <= 0 || type == id)
+                continue;
+            terraria_buff_handle_t *other = find_by_runtime_id(type);
+            if (!other || !other->group || !other->group[0] ||
+                strcmp(other->group, buff_handle->group) != 0)
+                continue;
+            patchlib_array_set(types, i, &zero);
+            patchlib_array_set(times, i, &zero);
+        }
+    }
+
+    /* 2. 光源宠物 / 观赏宠物：和原版 AddBuff_RemoveOldPetBuffsOfMatchingType 一致 */
+    if (buff_handle->light_pet || buff_handle->vanity_pet) {
+        for (size_t i = 0; i < slots; ++i) {
+            int type = 0;
+            if (!patchlib_array_at(types, i, &type) || type <= 0 || type == id)
+                continue;
+            terraria_buff_handle_t *other = find_by_runtime_id(type);
+            if (!other) continue;
+            if ((buff_handle->light_pet && other->light_pet) ||
+                (buff_handle->vanity_pet && other->vanity_pet)) {
+                patchlib_array_set(types, i, &zero);
+                patchlib_array_set(times, i, &zero);
+            }
+        }
+    }
+
+    /* 3. 选择槽位：已有同 ID 则刷新，否则找空位；
+     *    没有空位时按原版语义顶掉第一个非减益 Buff。 */
     for (size_t i = 0; i < slots; ++i) {
         int type = 0;
         if (!patchlib_array_at(types, i, &type)) continue;
         if (type == id) { existing = (int) i; break; }
         if (type == 0 && free_slot < 0) free_slot = (int) i;
+    }
+    if (existing < 0 && free_slot < 0) {
+        patch_handle_t debuff = PATCH_NULL;
+        patch_handle_t main_cls = patchlib_type_get_type("Terraria", "Main");
+        if (patchlib_is_valid(main_cls)) {
+            patch_handle_t f_debuff = patchlib_type_get_field(main_cls, "debuff");
+            if (patchlib_is_valid(f_debuff))
+                patchlib_field_get_value(f_debuff, PATCH_NULL, &debuff);
+            patchlib_free(f_debuff);
+            patchlib_free(main_cls);
+        }
+        if (patchlib_is_valid(debuff)) {
+            for (size_t i = 0; i < slots; ++i) {
+                int type = 0;
+                bool is_debuff = true;
+                if (!patchlib_array_at(types, i, &type) || type <= 0) continue;
+                if ((size_t) type < patchlib_array_length(debuff))
+                    patchlib_array_at(debuff, (size_t) type, &is_debuff);
+                if (!is_debuff) {
+                    free_slot = (int) i;
+                    patchlib_array_set(types, i, &zero);
+                    patchlib_array_set(times, i, &zero);
+                    break;
+                }
+            }
+        }
+        patchlib_free(debuff);
     }
 
     const int slot = existing >= 0 ? existing : free_slot;
@@ -625,7 +836,11 @@ int terraria_buff_manager_add(terraria_buff_handle_t *buff_handle, patch_handle_
     patchlib_free(times);
 
     if (buff_handle->buff_ops.apply)
-        buff_handle->buff_ops.apply(buff_handle, player, next);
+        buff_handle->buff_ops.apply(buff_handle, player, next, source);
+
+    /* 服务端写入后主动广播一次，和客机 Main 的自动同步等价 */
+    if (net_mode == 2 && who >= 0)
+        buff_net_send(50, who, 0, 0);
     return next;
 }
 
@@ -733,6 +948,7 @@ int terraria_buff_manager_time(terraria_buff_handle_t *buff_handle, patch_handle
     return result;
 }
 
+
 void terraria_buff_manager_remove(terraria_buff_handle_t *buff_handle, patch_handle_t player) {
     if (!buff_handle || player == PATCH_NULL ||
         !patchlib_is_valid(f_player_buff_type) ||
@@ -810,6 +1026,29 @@ static void buff_ensure_player_immune(patch_handle_t player) {
     buff_resize_instance_array(player, f_player_buff_immune, base + custom);
 }
 
+/* PlayerFileData.SetAsActive 会把角色文件里创建的 Player 实例换进
+ * Main.player[myPlayer]。该实例通常构造于 BuffID.Count 抬升之前，
+ * buffImmune 还是原版长度；换入后立刻补齐，否则按自定义 ID 访问越界。 */
+static void player_file_set_active_postfix(patch_handle_t this, void **args,
+                                           void *result,
+                                           const patch_method_signature_t *sig) {
+    (void) this; (void) args; (void) result; (void) sig;
+    const int my = main_int_field(&f_main_my_player, "myPlayer");
+    patch_handle_t players = main_object_field(&f_main_players, "player");
+    if (!patchlib_is_valid(players) || my < 0 ||
+        (size_t) my >= patchlib_array_length(players)) {
+        patchlib_free(players);
+        return;
+    }
+    patch_handle_t player = PATCH_NULL;
+    if (patchlib_array_at(players, (size_t) my, &player) &&
+        patchlib_is_valid(player)) {
+        buff_ensure_player_immune(player);
+        patchlib_free(player);
+    }
+    patchlib_free(players);
+}
+
 /* AddBuff/FindBuffIndex 会直接读 buffImmune[type]；PE 的构造函数按
  * 常量 401 分配，新玩家实例在自定义 ID 上会越界。进原版 AddBuff 前补齐。 */
 static bool add_buff_prefix(patch_handle_t this, void **args,
@@ -822,10 +1061,93 @@ static bool add_buff_prefix(patch_handle_t this, void **args,
     return false;
 }
 
+/* 在 Player.Update 清零 buffImmune 之前暂存自定义槽的免疫位。 */
+static bool player_update_prefix(patch_handle_t this, void **args,
+                                 const patch_method_signature_t *sig,
+                                 void *result) {
+    (void) args; (void) result; (void) sig;
+    const int who = player_who(this);
+    if (who < 0 || who >= 256) return false;
+    g_immune_save_valid[who] = false;
+    g_immune_save[who][0] = 0;
+    g_immune_save[who][1] = 0;
+    const size_t custom = tefstd_vector_size(&g_terraria_buff_registry);
+    if (custom == 0 || !patchlib_is_valid(f_player_buff_immune)) return false;
+    patch_handle_t arr = PATCH_NULL;
+    patchlib_field_get_value(f_player_buff_immune, this, &arr);
+    if (!patchlib_is_valid(arr)) {
+        patchlib_free(arr);
+        return false;
+    }
+    const size_t base = (size_t) terraria_buff_id_get_count();
+    const size_t len = patchlib_array_length(arr);
+    const size_t n = custom < BUFF_IMMUNE_MAX ? custom : BUFF_IMMUNE_MAX;
+    for (size_t i = 0; i < n; ++i) {
+        bool v = false;
+        if (base + i < len)
+            patchlib_array_at(arr, base + i, &v);
+        if (v) {
+            if (i < 64)
+                g_immune_save[who][0] |= (uint64_t) 1 << i;
+            else
+                g_immune_save[who][1] |= (uint64_t) 1 << (i - 64);
+        }
+    }
+    patchlib_free(arr);
+    g_immune_save_valid[who] = true;
+    return false;
+}
+
+static bool update_buffs_prefix(patch_handle_t this, void **args,
+                                const patch_method_signature_t *sig,
+                                void *result) {
+    (void) args; (void) result; (void) sig;
+    buff_ensure_player_immune(this);
+    /* 原版清零发生在 Update 里、UpdateBuffs 之前，这里把暂存的自定义免疫位写回。 */
+    const int who = player_who(this);
+    if (who < 0 || who >= 256 || !g_immune_save_valid[who]) return false;
+    g_immune_save_valid[who] = false;
+    const uint64_t lo = g_immune_save[who][0];
+    const uint64_t hi = g_immune_save[who][1];
+    if (!lo && !hi) return false;
+    patch_handle_t arr = PATCH_NULL;
+    patchlib_field_get_value(f_player_buff_immune, this, &arr);
+    if (patchlib_is_valid(arr)) {
+        const size_t base = (size_t) terraria_buff_id_get_count();
+        const size_t len = patchlib_array_length(arr);
+        bool yes = true;
+        for (size_t i = 0; i < BUFF_IMMUNE_MAX; ++i) {
+            const bool saved = i < 64 ? (lo >> i) & 1 : (hi >> (i - 64)) & 1;
+            if (saved && base + i < len)
+                patchlib_array_set(arr, base + i, &yes);
+        }
+    }
+    patchlib_free(arr);
+    return false;
+}
+
 static void update_buffs_postfix(patch_handle_t this, void **args, void *result,
                                  const patch_method_signature_t *sig) {
     (void) args; (void) result; (void) sig;
     player_tick(this);
+}
+
+/* 原版路径（PvP 消息 55、药水/物品的 buffType、网络转发）会直接调用
+ * Player.AddBuff，绕过内核的 add_ex；这里补一次 apply 回调。 */
+static void add_buff_postfix(patch_handle_t this, void **args, void *result,
+                             const patch_method_signature_t *sig) {
+    (void) result; (void) sig;
+    if (!args || !args[0] || this == PATCH_NULL) return;
+    /* 客机上的远端玩家只是网络镜像：原版 AddBuff 会提前返回，
+     * 这里也不触发 apply，避免拿旧状态误报。 */
+    if (main_int_field(&f_main_net_mode, "netMode") == 1 &&
+        player_who(this) != main_int_field(&f_main_my_player, "myPlayer"))
+        return;
+    const int type = *(int *) args[0];
+    terraria_buff_handle_t *h = find_by_runtime_id(type);
+    if (!h || !h->buff_ops.apply) return;
+    const int time = terraria_buff_manager_time(h, this);
+    if (time > 0) h->buff_ops.apply(h, this, time, PATCH_NULL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1078,6 +1400,26 @@ void terraria_buff_manager_refresh_display_text(terraria_buff_handle_t *buff_han
 /* 原版 GUIBuffs 与原版 MouseText 处理；内核不再安装任何手绘钩子。       */
 /* ------------------------------------------------------------------ */
 
+static bool g_update_hook_installed = false;
+
+/* 延迟到 Main.Initialize 之后安装：Player.Update 的 IL 引用
+ * CaptureManager.Instance，编译该方法会触发其静态构造；启动早期
+ * Main.instance/GraphicsDevice 还没就绪，会空指针崩溃。 */
+void terraria_buff_manager_install_update_hook(void) {
+    if (g_update_hook_installed) return;
+    patch_handle_t player_cls = patchlib_type_get_type("Terraria", "Player");
+    if (!patchlib_is_valid(player_cls)) return;
+    patch_handle_t update =
+            patchlib_type_get_method_by_param_count(player_cls, "Update", 1);
+    if (patchlib_is_valid(update)) {
+        patchlib_install_prepost_hook(update, player_update_prefix, NULL);
+        g_update_hook_installed = true;
+        TEKLOG_INFO("buff: hooked Player.Update (buffImmune preserve)");
+    }
+    patchlib_free(update);
+    patchlib_free(player_cls);
+}
+
 void terraria_buff_manager_init(void) {
     tefstd_vector_init(&g_terraria_buff_registry, sizeof(terraria_buff_handle_t *));
 
@@ -1089,15 +1431,33 @@ void terraria_buff_manager_init(void) {
         f_player_who_am_i = patchlib_type_get_field(player_cls, "whoAmI");
         patch_handle_t upd = patchlib_type_get_method_by_param_count(player_cls, "UpdateBuffs", 1);
         if (patchlib_is_valid(upd)) {
-            h_player_update = patchlib_install_prepost_hook(upd, NULL, update_buffs_postfix);
+            h_player_update = patchlib_install_prepost_hook(
+                upd, update_buffs_prefix, update_buffs_postfix);
             TEKLOG_INFO("buff: hooked Player.UpdateBuffs (%d)", (int) h_player_update);
         }
         patch_handle_t add = patchlib_type_get_method_by_param_count(player_cls, "AddBuff", 3);
         if (patchlib_is_valid(add)) {
-            patchlib_install_prepost_hook(add, add_buff_prefix, NULL);
-            TEKLOG_INFO("buff: hooked Player.AddBuff (buffImmune resize)");
+            patchlib_install_prepost_hook(add, add_buff_prefix, add_buff_postfix);
+            TEKLOG_INFO("buff: hooked Player.AddBuff (buffImmune resize + apply)");
         }
         patchlib_free(player_cls);
+    }
+
+    /* 角色选择：文件里的 Player 实例换入 Main.player[myPlayer] 时补扩容 */
+    {
+        patch_handle_t pfd_cls =
+                patchlib_type_get_type("Terraria.IO", "PlayerFileData");
+        if (patchlib_is_valid(pfd_cls)) {
+            patch_handle_t set_active =
+                    patchlib_type_get_method_by_param_count(pfd_cls, "SetAsActive", 0);
+            if (patchlib_is_valid(set_active)) {
+                patchlib_install_prepost_hook(
+                        set_active, NULL, player_file_set_active_postfix);
+                TEKLOG_INFO("buff: hooked PlayerFileData.SetAsActive (buffImmune resize)");
+            }
+            patchlib_free(set_active);
+            patchlib_free(pfd_cls);
+        }
     }
 
     /* 原生 Buff 栏接管：自定义 buff 已写进 buffType，由 GUIBuffs 直接绘制。

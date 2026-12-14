@@ -29,6 +29,31 @@ public static class Array
 {
     // 判断值类型是否能直接按内存布局封送。
     // Nullable<T>、含引用字段的结构体、开放泛型都无法 Marshal.SizeOf/StructureToPtr。
+    // IL2CPP 的 bool 数组元素是 1 字节，但 Marshal 默认按 4 字节 Win32 BOOL
+    // 读写：写 false 时会把后面的栈垃圾一起读成 true，读元素时又会写穿
+    // 调用方 1 字节的 C bool。这里统一按 1 字节处理。
+    private static bool IsNativeBool(Type type) => type == typeof(bool);
+
+    private static int NativeElementSize(Type type) =>
+        IsNativeBool(type) ? 1 : Marshal.SizeOf(type);
+
+    private static unsafe object ReadNativeValue(IntPtr ptr, Type type)
+    {
+        if (IsNativeBool(type))
+            return *(byte*)ptr != 0;
+        return Marshal.PtrToStructure(ptr, type);
+    }
+
+    private static unsafe void WriteNativeValue(object? value, IntPtr ptr, Type type)
+    {
+        if (IsNativeBool(type))
+        {
+            *(byte*)ptr = value is true ? (byte)1 : (byte)0;
+            return;
+        }
+        Marshal.StructureToPtr(value!, ptr, false);
+    }
+
     private static bool IsBlittable(Type type)
     {
         if (!type.IsValueType || type.IsGenericType || type.ContainsGenericParameters)
@@ -104,7 +129,7 @@ public static class Array
                 return IntPtr.Size;
 
             // Nullable<T> 等无法直接封送的值类型返回 0，调用方会跳过元素复制
-            return IsBlittable(elementType) ? Marshal.SizeOf(elementType) : 0;
+            return IsBlittable(elementType) ? NativeElementSize(elementType) : 0;
         }
         catch
         {
@@ -193,7 +218,7 @@ public static class Array
 
                 if (isValueType)
                 {
-                    var defaultValue = Marshal.PtrToStructure(dvalue, elementType);
+                    var defaultValue = ReadNativeValue(dvalue, elementType);
                     for (var i = copyCount; i < newArray.Length; i++)
                         if (newArray.Rank > 1)
                         {
@@ -281,7 +306,7 @@ public static class Array
             {
                 object? value;
                 if (elementType.IsValueType)
-                    value = Marshal.PtrToStructure(dvalue, elementType);
+                    value = ReadNativeValue(dvalue, elementType);
                 else
                 {
                     try { value = GCHandle.FromIntPtr(dvalue).Target; }
@@ -404,7 +429,7 @@ public static class Array
                 if (!IsBlittable(elementType))
                     return false;
 
-                Marshal.StructureToPtr(value, outValue, false);
+                WriteNativeValue(value, outValue, elementType);
             }
             else
             {
@@ -455,7 +480,7 @@ public static class Array
                     return false;
 
                 // 值类型从指针读取
-                newValue = Marshal.PtrToStructure(value, elementType);
+                newValue = ReadNativeValue(value, elementType);
             }
             else
             {
@@ -512,7 +537,7 @@ public static class Array
             if (elementType!.IsValueType)
             {
                 // 值类型：读取一次值，然后填充所有元素
-                var fillValue = Marshal.PtrToStructure(value, elementType);
+                var fillValue = ReadNativeValue(value, elementType);
                 for (var i = 0; i < array.Length; i++)
                     if (array.Rank > 1)
                     {
@@ -581,13 +606,13 @@ public static class Array
 
             if (isValueType)
             {
-                elementSize = Marshal.SizeOf(elementType);
+                elementSize = NativeElementSize(elementType);
 
                 // 值类型：直接从内存复制
                 for (var i = 0; i < count; i++)
                 {
                     var elementPtr = src + i * elementSize;
-                    var value = Marshal.PtrToStructure(elementPtr, elementType);
+                    var value = ReadNativeValue(elementPtr, elementType);
 
                     if (destArray.Rank > 1)
                     {
@@ -673,7 +698,7 @@ public static class Array
             if (isValueType)
             {
                 // 值类型：直接复制到内存
-                var elementSize = Marshal.SizeOf(elementType);
+                var elementSize = NativeElementSize(elementType);
 
                 for (var i = 0; i < count; i++)
                 {
@@ -691,7 +716,7 @@ public static class Array
                     var elementPtr = dest + i * elementSize;
 
                     if (value != null)
-                        Marshal.StructureToPtr(value, elementPtr, false);
+                        WriteNativeValue(value, elementPtr, elementType);
                     else
                         // 如果是 null，清零
                         *(long*)elementPtr = 0;

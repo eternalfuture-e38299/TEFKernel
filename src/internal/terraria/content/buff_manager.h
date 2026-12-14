@@ -24,6 +24,9 @@ void terraria_buff_manager_resize(void);
 /** Main.Initialize 完全结束后再抬 PC 的 BuffID.Count */
 void terraria_buff_manager_raise_count(void);
 
+/** 等 Main.instance/GraphicsDevice 就绪后安装 Player.Update 钩子 */
+void terraria_buff_manager_install_update_hook(void);
+
 /** 为自定义 Buff 创建/写入图标（无图标用占位图） */
 void terraria_buff_manager_init_texture2d(void);
 
