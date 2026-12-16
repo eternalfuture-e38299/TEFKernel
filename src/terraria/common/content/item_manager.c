@@ -267,6 +267,8 @@ static patch_handle_t f_pref_boomerang = PATCH_NULL;
 static patch_handle_t f_pref_legendary2 = PATCH_NULL;
 static patch_handle_t f_can_get_prefixes = PATCH_NULL;
 static int g_prefix_sets_state = -1; // -1 未解析 / 0 失败 / 1 就绪
+static patch_handle_t f_accessory = PATCH_NULL;
+static patch_handle_t f_vanity = PATCH_NULL;
 
 /* Mod 声明的"可重铸类别"。按**句柄**记录（注册后立即声明，不依赖 runtime_id
  * 何时分配）。0 = 未声明 = 不可重铸（内核不做推断，尊重作者意图）。 */
@@ -373,6 +375,48 @@ static int resolve_prefix_sets(void) {
         TEKLOG_INFO("prefix: rollable-prefix sets resolved");
     }
     return g_prefix_sets_state;
+}
+
+static bool prefix_set_contains(patch_handle_t field, int type) {
+    if (!patchlib_is_valid(field))
+        return false;
+    patch_handle_t array = PATCH_NULL;
+    bool value = false;
+    // 借用静态字段内的数组。初始化和扩容都可能替换它。
+    patchlib_field_get_value(field, PATCH_NULL, &array);
+    return array && patchlib_is_valid(array) && (size_t)type < patchlib_array_length(array) &&
+           patchlib_array_at(array, (size_t)type, &value) && value;
+}
+
+terraria_prefix_category_t terraria_item_manager_get_prefix_category(patch_handle_t item) {
+    if (!item || !patchlib_is_valid(f_type) || resolve_prefix_sets() != 1)
+        return TERRARIA_PREFIX_CAT_NONE;
+
+    int type = 0;
+    patchlib_field_get_value(f_type, item, &type);
+    if (type <= 0)
+        return TERRARIA_PREFIX_CAT_NONE;
+
+    // 顺序与原版 Item.GetRollablePrefixes 一致。
+    const patch_handle_t weapon_sets[] = {
+        f_pref_swords, f_pref_spears, f_pref_guns, f_pref_magic, f_pref_summon, f_pref_boomerang
+    };
+    for (size_t i = 0; i < sizeof(weapon_sets) / sizeof(weapon_sets[0]); ++i) {
+        if (prefix_set_contains(weapon_sets[i], type))
+            return (terraria_prefix_category_t)(TERRARIA_PREFIX_CAT_MELEE + i);
+    }
+    if (prefix_set_contains(f_pref_legendary2, type))
+        return TERRARIA_PREFIX_CAT_BOOMERANG;
+
+    if (prefix_set_contains(f_can_get_prefixes, type) &&
+        patchlib_is_valid(f_accessory) && patchlib_is_valid(f_vanity)) {
+        bool accessory = false, vanity = false;
+        patchlib_field_get_value(f_accessory, item, &accessory);
+        patchlib_field_get_value(f_vanity, item, &vanity);
+        if (accessory && !vanity)
+            return TERRARIA_PREFIX_CAT_ACCESSORY;
+    }
+    return TERRARIA_PREFIX_CAT_NONE;
 }
 
 /* 静态 bool[] 字段的第 type 位置 true（每次现取数组对象：
@@ -1827,6 +1871,8 @@ void terraria_item_manager_init() {
 
     patch_handle_t item_class = patchlib_type_get_type("Terraria", "Item");
     f_type = patchlib_type_get_field(item_class, "type");
+    f_accessory = patchlib_type_get_field(item_class, "accessory");
+    f_vanity = patchlib_type_get_field(item_class, "vanity");
     f_stack = patchlib_type_get_field(item_class, "stack");
     f_material = patchlib_type_get_field(item_class, "material");
     {

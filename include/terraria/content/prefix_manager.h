@@ -110,6 +110,10 @@ DEFINE_FUNCTION(bool, terraria_prefix_manager_register_prefix,
 
 DEFINE_FUNCTION(bool, terraria_prefix_manager_unregister_prefix_by_id, int runtime_id)
 
+/** 按注册句柄注销，支持 ID 分配前的加载回滚。应在加载回滚或清理阶段调用。 */
+DEFINE_FUNCTION(bool, terraria_prefix_manager_unregister_prefix,
+                terraria_prefix_handle_t *prefix_handle)
+
 DEFINE_FUNCTION(terraria_prefix_handle_t*, terraria_prefix_manager_get_prefix, int runtime_id)
 
 DEFINE_FUNCTION(tefstd_vector_t*, terraria_prefix_manager_get_prefixes)

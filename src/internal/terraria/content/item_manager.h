@@ -25,6 +25,7 @@
 #define TEFKERNEL_INTERNAL_ITEM_MANAGER_H
 
 #include "terraria/content/item_manager.h"
+#include "terraria/content/prefix_manager.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -58,6 +59,9 @@ typedef struct {
 } terraria_item_handles_t;
 
 void terraria_item_manager_get_item_ops(terraria_item_handles_t *out);
+
+/* 从原版分类表读取物品实际使用的词缀池。 */
+terraria_prefix_category_t terraria_item_manager_get_prefix_category(patch_handle_t item);
 
 /**
  * @brief 按稳定字符串键 (loader/mod/internal_name) 查找自定义物品

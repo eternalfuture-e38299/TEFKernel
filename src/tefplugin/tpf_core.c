@@ -1260,6 +1260,7 @@ void tpf_init_libtefkernel() {
     // prefix_manager
     TPF_KERNEL_SYMBOL(terraria_prefix_manager_register_prefix);
     TPF_KERNEL_SYMBOL(terraria_prefix_manager_unregister_prefix_by_id);
+    TPF_KERNEL_SYMBOL(terraria_prefix_manager_unregister_prefix);
     TPF_KERNEL_SYMBOL(terraria_prefix_manager_get_prefix);
     TPF_KERNEL_SYMBOL(terraria_prefix_manager_find_prefix);
     TPF_KERNEL_SYMBOL(terraria_prefix_id_get_count);
