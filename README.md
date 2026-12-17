@@ -167,7 +167,7 @@ TEFKernel 项目使用了以下优秀的开源库来实现其核心功能：
 |:-----------------------------------------------|:-------------------------------------------------------------------------------------------------------------------|:-------------|
 | **[LZ4](https://github.com/lz4/lz4)**          | 极速无损压缩算法，用于 TEF 包中条目的实时压缩/解压                                                                 | BSD-2-Clause |
 | **[Dobby](https://github.com/jmpews/Dobby)**   | 跨平台 Hook 框架，用于拦截和修改函数调用（IL2CPP/Android 平台核心）                                                | MIT          |
-| **[libffi](https://github.com/libffi/libffi)** | 外部函数接口库，用于实现动态调用和类型转换（通过 [zuri-lang/ffi](https://github.com/zuri-lang/ffi) 的 CMake 绑定） | MIT          |
+| **[libffi 3.8.3](https://github.com/libffi/libffi/releases/tag/v3.8.3)** | Android 原生函数调用和回调 | MIT |
 | **[xDL](https://github.com/hexhacking/xDL)**   | Android 平台的增强版 `dlopen`/`dlsym`，用于可靠地定位和加载 `libil2cpp.so`                                         | MIT          |
 
 ### 桌面端额外依赖
@@ -178,7 +178,7 @@ TEFKernel 项目使用了以下优秀的开源库来实现其核心功能：
 
 > **💡 说明**：
 > - 所有第三方库均在其原始许可证下使用，TEFKernel 不会修改它们的许可证条款。
-> - 部分库（如 libffi）通过 CMake 构建系统自动集成，无需手动下载。
+> - Android 构建使用仓库内的 libffi 官方源码，由项目的 CMake 配置构建。参见 [上游来源与校验值](libs/libffi/UPSTREAM.md)和 [MIT 许可证原文](libs/libffi/LICENSE)。
 > - HarmonyX 仅在桌面端（Windows/Linux/macOS）的 C# 加载器中使用，Android 平台不依赖该库。
 > - Dobby 仅在移动端集成，桌面端不依赖该库
 
