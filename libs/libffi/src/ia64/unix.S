@@ -186,6 +186,12 @@ ffi_call_unix:
 	;;
 
 .Lst_small_struct:
+	// sp points at gp_regs[6] of the ia64_args frame, so only
+	// 16 bytes remain above it; the 16 bytes past that belong to
+	// the caller unless stack arguments were passed.  Drop sp
+	// first so that r8-r11 are staged in gp_regs[4..7], which are
+	// dead now that out4-out7 have been loaded.
+	add	sp = -16, sp
 	cmp.lt	p6, p0 = 8, in3
 	cmp.lt	p7, p0 = 16, in3
 	cmp.lt	p8, p0 = 24, in3
@@ -553,6 +559,9 @@ ffi_closure_unix:
 	data8	@pcrel(.Lst_void)		// FFI_TYPE_STRUCT
 	data8	@pcrel(.Lst_int64)		// FFI_TYPE_POINTER
 	data8	@pcrel(.Lst_void)		// FFI_TYPE_COMPLEX (not implemented)
+	data8	@pcrel(.Lst_void)		// FFI_TYPE_UINT128 (not implemented)
+	data8	@pcrel(.Lst_void)		// FFI_TYPE_SINT128 (not implemented)
+	data8	@pcrel(.Lst_void)		// FFI_TYPE_VECTOR  (rejected in ffi_prep_cif_core)
 	data8 	@pcrel(.Lst_small_struct)	// FFI_IA64_TYPE_SMALL_STRUCT
 	data8	@pcrel(.Lst_hfa_float)		// FFI_IA64_TYPE_HFA_FLOAT
 	data8	@pcrel(.Lst_hfa_double)		// FFI_IA64_TYPE_HFA_DOUBLE
@@ -575,6 +584,9 @@ ffi_closure_unix:
 	data8	@pcrel(.Lld_void)		// FFI_TYPE_STRUCT
 	data8	@pcrel(.Lld_int)		// FFI_TYPE_POINTER
 	data8	@pcrel(.Lld_void)		// FFI_TYPE_COMPLEX (not implemented)
+	data8	@pcrel(.Lld_void)		// FFI_TYPE_UINT128 (not implemented)
+	data8	@pcrel(.Lld_void)		// FFI_TYPE_SINT128 (not implemented)
+	data8	@pcrel(.Lld_void)		// FFI_TYPE_VECTOR  (rejected in ffi_prep_cif_core)
 	data8 	@pcrel(.Lld_small_struct)	// FFI_IA64_TYPE_SMALL_STRUCT
 	data8	@pcrel(.Lld_hfa_float)		// FFI_IA64_TYPE_HFA_FLOAT
 	data8	@pcrel(.Lld_hfa_double)		// FFI_IA64_TYPE_HFA_DOUBLE
