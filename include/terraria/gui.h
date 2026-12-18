@@ -60,6 +60,10 @@ typedef struct tef_gui_frame_t {
     float mouse_y;       //<< 指针 Y
     bool  mouse_down;    //<< 按住
     bool  mouse_pressed; //<< 本帧刚按下
+    bool  game_menu;     // 主菜单及其子页面
+    bool  options_open;  // 游戏内设置
+    bool  inventory_open;// 游戏内背包
+    bool  fancy_ui_open; // 原版特殊界面
 } tef_gui_frame_t;
 
 typedef void (*tef_gui_draw_cb)(const tef_gui_frame_t *frame, void *user);

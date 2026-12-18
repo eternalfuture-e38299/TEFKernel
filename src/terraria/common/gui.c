@@ -103,6 +103,9 @@ static patch_handle_t m_get_mouse_x, m_get_mouse_y, m_get_mouse_left, m_get_mous
 
 static patch_hook_id_t g_draw_hook = PATCH_HOOK_INVALID_ID;
 static bool g_enabled;
+#if defined(__ANDROID__)
+static void *g_menu_layout_root;
+#endif
 static bool g_in_draw;
 static bool g_batch_open;
 static void *g_sb;
@@ -412,7 +415,8 @@ void terraria_gui_rect(float x, float y, float w, float h, unsigned rgba) {
 #endif
 }
 
-void terraria_gui_text(const char *text, const float x, const float y, const float scale, const unsigned rgba) {
+static void gui_text_anchored(const char *text, float x, float y, float scale,
+                              unsigned rgba, float ax, float ay) {
     if (!g_in_draw || g_sb == NULL || m_border_string == PATCH_NULL || !text || !*text)
         return;
     void *temp_pin = NULL;
@@ -425,16 +429,19 @@ void terraria_gui_text(const char *text, const float x, const float y, const flo
     v2f pos = {.x = x, .y = y};
     color4 c = premul_color4(color_of(rgba));
     float sc = scale <= 0 ? 1.0f : scale;
-    float ax = 0.0f, ay = 0.0f;
     int32_t max_chars = -1;
 #if defined(__ANDROID__)
     const fn_border_string fn = patchlib_method_get_pointer(m_border_string);
-    if (fn) fn(g_sb, str, pos, c, sc, 0.0f, 0.0f, -1);
+    if (fn) fn(g_sb, str, pos, c, sc, ax, ay, max_chars);
 #else
     void *args[8] = {&g_sb, &str, &pos, &c, &sc, &ax, &ay, &max_chars};
     patchlib_method_invoke_args(m_border_string, NULL, NULL, args);
 #endif
     text_release_temp(temp_pin);
+}
+
+void terraria_gui_text(const char *text, const float x, const float y, const float scale, const unsigned rgba) {
+    gui_text_anchored(text, x, y, scale, rgba, 0.0f, 0.0f);
 }
 
 void terraria_gui_string_text(patch_handle_t text, const float x, const float y, const float scale,
@@ -596,6 +603,162 @@ void terraria_gui_remove_draw(tef_gui_draw_cb cb) {
 /* 帧钩子                                                              */
 /* ------------------------------------------------------------------ */
 
+#if defined(__ANDROID__)
+/* 使用原版手机菜单的版本布局，只镜像横向位置和对齐。 */
+static bool draw_mobile_menu_version(void) {
+    static patch_handle_t instance, version, layout, copy, draw;
+    static patch_handle_t anchor, alignment, location;
+    if (!g_menu_layout_root) {
+        patch_handle_t menu_cls = patchlib_type_get_type("", "MainMenu_Layout");
+        patch_handle_t layout_cls = patchlib_type_get_type("", "String_Layout");
+        patch_handle_t gui_cls = patchlib_type_get_type("", "GUIString");
+        patch_handle_t string_cls = patchlib_type_get_type("System", "String");
+        if (!menu_cls || !layout_cls || !gui_cls || !string_cls)
+            return false;
+        instance = patchlib_type_get_field(menu_cls, "Instance");
+        version = patchlib_type_get_field(menu_cls, "VersionNumber");
+        anchor = patchlib_type_get_field(layout_cls, "Anchor");
+        alignment = patchlib_type_get_field(layout_cls, "Alignment");
+        location = patchlib_type_get_field(layout_cls, "Location");
+        copy = patchlib_type_get_method_by_param_count(layout_cls, "Copy", 1);
+        patch_handle_t types[] = {layout_cls, string_cls};
+        draw = patchlib_type_get_method_by_param_types(gui_cls, "Draw", 2, types);
+        if (!instance || !version || !anchor || !alignment || !location || !copy || !draw)
+            return false;
+        layout = patchlib_type_new_instance(layout_cls);
+        if (layout)
+            g_menu_layout_root = patchlib_object_root(layout);
+        if (!g_menu_layout_root)
+            return false;
+    }
+
+    patch_handle_t menu = PATCH_NULL, original = PATCH_NULL;
+    patchlib_field_get_value(instance, PATCH_NULL, &menu);
+    if (!menu)
+        return false;
+    patchlib_field_get_value(version, menu, &original);
+    if (!original)
+        return false;
+    void *copy_args[] = {&original};
+    if (!patchlib_method_invoke_args(copy, layout, NULL, copy_args))
+        return false;
+    v2f offset = {0};
+    patchlib_field_get_value(location, original, &offset);
+    offset.x = -offset.x;
+    int right = 36; /* LayoutCalculator.AnchorType.BottomRight */
+    patchlib_field_set_value(anchor, layout, &right);
+    patchlib_field_set_value(alignment, layout, &right);
+    patchlib_field_set_value(location, layout, &offset);
+
+    void *pin = NULL;
+    patch_handle_t label = text_handle(TEFKERNEL_BUILD_LABEL, &pin);
+    bool drawn = false;
+    if (label && ensure_batch()) {
+        void *draw_args[] = {&layout, &label};
+        drawn = patchlib_method_invoke_args(draw, PATCH_NULL, NULL, draw_args);
+    }
+    text_release_temp(pin);
+    return drawn;
+}
+#else
+/* 原版 PC 版本号先画四个偏移 2 像素的黑边，再画正文。 */
+static bool draw_desktop_menu_version(float x, float y) {
+    static patch_handle_t mouse_text, get_font, measure;
+    static patch_handle_t draw;
+    if (!mouse_text) {
+        patch_handle_t assets = patchlib_type_get_type("Terraria.GameContent", "FontAssets");
+        if (assets) {
+            mouse_text = patchlib_type_get_field(assets, "MouseText");
+            patchlib_free(assets);
+        }
+    }
+    if (!mouse_text)
+        return false;
+    patch_handle_t asset = PATCH_NULL, font = PATCH_NULL;
+    patchlib_field_get_value(mouse_text, PATCH_NULL, &asset);
+    if (!asset)
+        return false;
+    if (!get_font) {
+        patch_handle_t cls = patchlib_field_get_type_handle(mouse_text);
+        if (cls) {
+            get_font = patchlib_type_get_method_by_param_count(cls, "get_Value", 0);
+            patchlib_free(cls);
+        }
+    }
+    if (get_font)
+        patchlib_method_invoke_args(get_font, asset, &font, NULL);
+    patchlib_free(asset);
+    if (!font)
+        return false;
+
+    if (!draw) {
+        patch_handle_t extensions = patchlib_type_get_type(
+                "ReLogic.Graphics", "DynamicSpriteFontExtensionMethods");
+        if (extensions) {
+            draw = patchlib_type_get_method_by_param_count(extensions, "DrawString", 12);
+            patchlib_free(extensions);
+        }
+    }
+    if (!measure) {
+        patch_handle_t cls = patchlib_type_get_type("ReLogic.Graphics", "DynamicSpriteFont");
+        patch_handle_t string_cls = patchlib_type_get_type("System", "String");
+        if (cls && string_cls)
+            measure = patchlib_type_get_method_by_param_types(cls, "MeasureString", 1, &string_cls);
+        if (cls) patchlib_free(cls);
+        if (string_cls) patchlib_free(string_cls);
+    }
+    void *pin = NULL;
+    patch_handle_t label = text_handle(TEFKERNEL_BUILD_LABEL, &pin);
+    v2f size = {0};
+    void *args[] = {&label};
+    const bool ready = label && measure && draw && ensure_batch() &&
+            patchlib_method_invoke_args(measure, font, &size, args);
+    if (ready) {
+        x -= size.x;
+        y -= size.y;
+        const v2f offsets[] = {{-2, 0}, {2, 0}, {0, -2}, {0, 2}, {0, 0}};
+        v2f origin = {0};
+        float rotation = 0.0f, scale = 1.0f, depth = 0.0f;
+        int effects = 0;
+        patch_handle_t empty = PATCH_NULL;
+        for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+            v2f pos = {x + offsets[i].x, y + offsets[i].y};
+            color4 color = i == 4 ? (color4){255, 255, 255, 76} : (color4){0, 0, 0, 76};
+            void *draw_args[] = {&g_sb, &font, &label, &pos, &color, &rotation,
+                                 &origin, &scale, &effects, &depth, &empty, &empty};
+            patchlib_method_invoke_args(draw, PATCH_NULL, NULL, draw_args);
+        }
+    }
+    text_release_temp(pin);
+    patchlib_free(font);
+    return ready;
+}
+#endif
+
+static void draw_menu_version(const tef_gui_frame_t *frame, void *user) {
+    (void)user;
+    if (!frame->game_menu || frame->screen_w <= 24 || frame->screen_h <= 24)
+        return;
+
+    float scale = 1.0f;
+    float margin = 12.0f;
+#if defined(__ANDROID__)
+    if (draw_mobile_menu_version())
+        return;
+    /* 手机原版版本号走菜单布局缩放，覆盖层则直接使用屏幕坐标。 */
+    const float height_scale = (float)frame->screen_h / 480.0f;
+    const float width_scale = (float)frame->screen_w / 600.0f;
+    scale = height_scale < width_scale ? height_scale : width_scale;
+    margin *= scale;
+#else
+    if (draw_desktop_menu_version((float)frame->screen_w - margin,
+                                  (float)frame->screen_h - margin))
+        return;
+#endif
+    gui_text_anchored(TEFKERNEL_BUILD_LABEL, (float)frame->screen_w - margin,
+                      (float)frame->screen_h - margin, scale, 0xFFFFFFFFu, 1.0f, 1.0f);
+}
+
 static void frame_postfix(patch_handle_t this, void **args, void *result,
                           const patch_method_signature_t *sig) {
     (void) this; (void) args; (void) result; (void) sig;
@@ -615,15 +778,6 @@ static void frame_postfix(patch_handle_t this, void **args, void *result,
         terraria_gui_end_frame_cleanup();
         return;
     }
-    /* 和原版 Buff 栏一致：菜单/背包/暂停/特殊 UI 打开时不画 */
-    if (read_stat_bool(a_game_menu, m_get_game_menu) ||
-        read_stat_bool(a_options_window, m_get_options_window) ||
-        read_stat_bool(a_inventory, m_get_inventory) ||
-        read_stat_bool(a_fancy_ui, m_get_fancy_ui)) {
-        terraria_gui_end_frame_cleanup();
-        return;
-    }
-
     void *sb = NULL;
     memset(g_read_buf, 0, sizeof(g_read_buf));
     patchlib_field_get_value(f_sprite_batch, NULL, g_read_buf);
@@ -635,6 +789,10 @@ static void frame_postfix(patch_handle_t this, void **args, void *result,
 
     g_frame.screen_w = read_stat_int(a_screen_w, m_get_screen_w, 0);
     g_frame.screen_h = read_stat_int(a_screen_h, m_get_screen_h, 0);
+    g_frame.game_menu = read_stat_bool(a_game_menu, m_get_game_menu);
+    g_frame.options_open = read_stat_bool(a_options_window, m_get_options_window);
+    g_frame.inventory_open = read_stat_bool(a_inventory, m_get_inventory);
+    g_frame.fancy_ui_open = read_stat_bool(a_fancy_ui, m_get_fancy_ui);
     g_frame.mouse_x = (float) read_stat_int(a_mouse_x, m_get_mouse_x, 0);
     g_frame.mouse_y = (float) read_stat_int(a_mouse_y, m_get_mouse_y, 0);
     g_frame.mouse_down = read_stat_bool(a_mouse_left, m_get_mouse_left);
@@ -844,6 +1002,8 @@ void terraria_gui_init(void) {
         draw = patchlib_type_get_method(t_main, "Draw");
     if (patchlib_is_valid(draw)) {
         g_draw_hook = patchlib_install_prepost_hook(draw, NULL, frame_postfix);
+        if (g_draw_hook != PATCH_HOOK_INVALID_ID)
+            terraria_gui_add_draw(draw_menu_version, NULL);
         TEKLOG_INFO("gui: ready (draw hook=%d, tex=%d)", (int) g_draw_hook,
                     m_draw_tex != PATCH_NULL);
     } else {
@@ -859,6 +1019,12 @@ void terraria_gui_init(void) {
 }
 
 void terraria_gui_shutdown(void) {
+#if defined(__ANDROID__)
+    if (g_menu_layout_root) {
+        patchlib_object_unroot(g_menu_layout_root);
+        g_menu_layout_root = NULL;
+    }
+#endif
     if (g_draw_hook != PATCH_HOOK_INVALID_ID) {
         patchlib_uninstall_hook(g_draw_hook);
         g_draw_hook = PATCH_HOOK_INVALID_ID;
