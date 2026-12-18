@@ -55,41 +55,6 @@ static void apply_pending_accessories_now(void);
 static patch_handle_t item_id_count;
 static terraria_item_handle_t unknown_item;
 
-/*
-static const char *unknown_item_text(language_culture_t l) {
-    if (l == LANGUAGE_ENGLISH)
-        return "{"
-                "\"item_name_tefkernel_tefkernel\": {"
-                "\"unknown\": \"英文\""
-                "}"
-                "}";
-
-
-    return "{"
-            "\"item_name_tefkernel_tefkernel\": {"
-            "\"unknown\": \"不知道什么语言所以UNKNOWN\""
-            "},"
-            "\"item_tooltip_tefkernel_tefkernel\": {"
-            "\"unknown\": \"傻逼泰拉代码\""
-            "}"
-            "}";
-}
-*/
-
-// UNKNOWN 占位物不再加合成配方（会出现在合成表里，还可以用 1 个木材刷 9999 个）
-/*static void unknown_item_recipe() {
-     terraria_recipe_set_result(unknown_item.runtime_id, 9999);
-     terraria_recipe_set_material((int[2]){9, 1}, 1);
-     terraria_recipe_add();
-}*/
-
-/*
-static void unknown_item_early_init(terraria_item_handle_t *current) {
-    (void) current;
-    // terraria_recipe_manager_register_callback(unknown_item_recipe);
-    // terraria_language_manager_register_callback(unknown_item_text);
-}
-*/
 
 // 未知物品的属性设置
 static void unknown_item_set_defaults(terraria_item_handle_t *current,
