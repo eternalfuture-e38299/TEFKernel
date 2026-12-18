@@ -29,6 +29,7 @@
 #endif
 
 #include <stdint.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,6 +76,14 @@ static const char *const g_main_tile_arrays[] = {
 };
 
 tefstd_vector_t g_terraria_tile_registry;
+
+typedef struct tile_outline_entry {
+    terraria_tile_handle_t *tile;
+    patch_handle_t (*get_outline)(terraria_tile_handle_t *);
+    struct tile_outline_entry *next;
+} tile_outline_entry_t;
+
+static tile_outline_entry_t *g_tile_outlines;
 
 /* 提前声明 */
 static void resize_all_type_tile_arrays(patch_handle_t target_type,
@@ -575,10 +584,7 @@ static int compare_tiles(const void *left, const void *right) {
     return strcmp(a->internal_name, b->internal_name);
 }
 
-/* 写 bool 数组元素。
- * Android 的 patchlib_array_set 是 memcpy(element_size)，传 1 字节即可；
- * 桌面 loader 对 bool 按 4 字节 BOOL 封送（Marshal.SizeOf(bool)==4），逐元素
- * set 不可靠（实测 write=0 read=1），所以改为整表暂存读写。 */
+/* Android 和桌面托管桥都按单字节封送 bool 数组元素。 */
 static bool set_bool_array_element(patch_handle_t array, size_t index,
                                    bool value) {
     if (!patchlib_is_valid(array)) {
@@ -588,26 +594,8 @@ static bool set_bool_array_element(patch_handle_t array, size_t index,
     if (index >= length) {
         return false;
     }
-#if defined(__ANDROID__)
     unsigned char byte = value ? 1 : 0;
     return patchlib_array_set(array, index, &byte);
-#else
-    if (length > 8192) {
-        int word = value ? 1 : 0;
-        return patchlib_array_set(array, index, &word);
-    }
-    int *stage = (int *)malloc(length * sizeof(int));
-    if (!stage) {
-        return false;
-    }
-    bool ok = false;
-    if (patchlib_array_copy_to_c(stage, array, length)) {
-        stage[index] = value ? 1 : 0;
-        ok = patchlib_array_copy_from_c(array, stage, length);
-    }
-    free(stage);
-    return ok;
-#endif
 }
 
 static void modal_fill_bool_array(patch_handle_t old_array,
@@ -1252,8 +1240,9 @@ static void fill_vanilla_reference_slots(int total) {
     if (patchlib_is_valid(texture_assets)) {
         patch_handle_t field =
                 patchlib_type_get_field(texture_assets, "HighlightMask");
-        fill_new_slots(field, "TextureAssets.HighlightMask",
-                       g_vanilla_tile_count, total);
+        if (resize_field_array(field, "TextureAssets.HighlightMask", total))
+            fill_new_slots(field, "TextureAssets.HighlightMask",
+                           g_vanilla_tile_count, total);
         if (patchlib_is_valid(field))
             patchlib_free(field);
         patchlib_free(texture_assets);
@@ -1275,15 +1264,31 @@ static void fill_vanilla_reference_slots(int total) {
 /* 贴图加载完成后设置自定义交互图格的 HasOutlines。
  * 前提：TextureAssets.HighlightMask 的新槽位已经用原版模板 Asset 填好。 */
 static void apply_has_outlines_after_load(void) {
+    patch_handle_t assets = patchlib_type_get_type(
+            "Terraria.GameContent", "TextureAssets");
+    if (!patchlib_is_valid(assets))
+        return;
+    patch_handle_t masks = PATCH_NULL;
+    patch_handle_t field = patchlib_type_get_field(assets, "HighlightMask");
+    if (patchlib_is_valid(field)) {
+        patchlib_field_get_value(field, PATCH_NULL, &masks);
+        patchlib_free(field);
+    }
+    patchlib_free(assets);
+    if (!patchlib_is_valid(masks))
+        return;
+
     patch_handle_t tile_id_type =
             patchlib_type_get_type("Terraria.ID", "TileID");
-    if (!patchlib_is_valid(tile_id_type))
+    patch_handle_t sets_type = PATCH_NULL;
+    if (patchlib_is_valid(tile_id_type)) {
+        sets_type = patchlib_type_get_inner_type(tile_id_type, "Sets");
+        patchlib_free(tile_id_type);
+    }
+    if (!patchlib_is_valid(sets_type)) {
+        patchlib_free(masks);
         return;
-    patch_handle_t sets_type =
-            patchlib_type_get_inner_type(tile_id_type, "Sets");
-    patchlib_free(tile_id_type);
-    if (!patchlib_is_valid(sets_type))
-        return;
+    }
 
     for (size_t i = 0;
          i < tefstd_vector_size(&g_terraria_tile_registry); ++i) {
@@ -1292,11 +1297,22 @@ static void apply_has_outlines_after_load(void) {
                         &g_terraria_tile_registry, i);
         if (!tile || tile->runtime_id < 0)
             continue;
-        if (tile->container || tile->interactable)
-            set_tile_set_bool(sets_type, "HasOutlines",
-                              tile->runtime_id, true);
+        bool enabled = tile->container || tile->interactable;
+        for (tile_outline_entry_t *entry = g_tile_outlines; entry; entry = entry->next) {
+            if (entry->tile != tile)
+                continue;
+            patch_handle_t asset = entry->get_outline(tile);
+            enabled = patchlib_is_valid(asset);
+            if (enabled) {
+                enabled = patchlib_array_set(masks, (size_t)tile->runtime_id, &asset);
+                patchlib_free(asset);
+            }
+            break;
+        }
+        set_tile_set_bool(sets_type, "HasOutlines", tile->runtime_id, enabled);
     }
     patchlib_free(sets_type);
+    patchlib_free(masks);
 }
 
 /* TileMaterials 的静态构造里才 new 出 MaterialsByTileId，如果我们在它初始化
@@ -1542,6 +1558,23 @@ bool terraria_tile_manager_register_tile(terraria_tile_handle_t *tile) {
             &g_terraria_tile_registry, &tile);
 }
 
+bool terraria_tile_manager_register_with_outline(
+        terraria_tile_handle_t *tile,
+        patch_handle_t (*get_outline)(terraria_tile_handle_t *)) {
+    if (!get_outline)
+        return terraria_tile_manager_register_tile(tile);
+    tile_outline_entry_t *entry = malloc(sizeof(*entry));
+    if (!entry)
+        return false;
+    if (!terraria_tile_manager_register_tile(tile)) {
+        free(entry);
+        return false;
+    }
+    *entry = (tile_outline_entry_t){tile, get_outline, g_tile_outlines};
+    g_tile_outlines = entry;
+    return true;
+}
+
 bool terraria_tile_manager_unregister_tile(terraria_tile_handle_t *tile) {
     if (!tile) {
         return false;
@@ -1558,6 +1591,16 @@ bool terraria_tile_manager_unregister_tile(terraria_tile_handle_t *tile) {
 
         const bool removed = tefstd_vector_erase(
                 &g_terraria_tile_registry, i, PATCH_NULL);
+        if (removed) {
+            for (tile_outline_entry_t **link = &g_tile_outlines; *link; link = &(*link)->next) {
+                tile_outline_entry_t *entry = *link;
+                if (entry->tile == tile) {
+                    *link = entry->next;
+                    free(entry);
+                    break;
+                }
+            }
+        }
         if (removed && g_ids_assigned) {
             terraria_tile_manager_assign_ids();
             terraria_tile_manager_resize();
@@ -2943,11 +2986,16 @@ static void tile_frame_important_postfix(patch_handle_t this, void **args,
 
     validate_multitile_at(i, j, h);
 
+    /* 通用多格预设由自定义结构校验处理，避免原版家具专用规则再次拆除图格。 */
+    if (h->object_style == TERRARIA_TILE_OBJECT_STYLE_2X1 ||
+        h->object_style == TERRARIA_TILE_OBJECT_STYLE_2X2 ||
+        h->object_style == TERRARIA_TILE_OBJECT_STYLE_3X2)
+        return;
+
     static patch_handle_t wg_cls = PATCH_NULL;
     static patch_handle_t m_chk_1x1 = PATCH_NULL;
     static patch_handle_t m_chk_1x2 = PATCH_NULL;
     static patch_handle_t m_chk_2x1 = PATCH_NULL;
-    static patch_handle_t m_chk_2x2 = PATCH_NULL;
     static patch_handle_t m_chk_3x2 = PATCH_NULL;
     static patch_handle_t m_chk_3x3 = PATCH_NULL;
     static patch_handle_t m_chk_3x3w = PATCH_NULL;
@@ -2958,7 +3006,6 @@ static void tile_frame_important_postfix(patch_handle_t this, void **args,
             m_chk_1x1 = patchlib_type_get_method_by_param_count(wg_cls, "Check1x1", 3);
             m_chk_1x2 = patchlib_type_get_method_by_param_count(wg_cls, "Check1x2", 3);
             m_chk_2x1 = patchlib_type_get_method_by_param_count(wg_cls, "Check2x1", 3);
-            m_chk_2x2 = patchlib_type_get_method_by_param_count(wg_cls, "Check2x2", 3);
             m_chk_3x2 = patchlib_type_get_method_by_param_count(wg_cls, "Check3x2", 3);
             m_chk_3x3 = patchlib_type_get_method_by_param_count(wg_cls, "Check3x3", 3);
             m_chk_3x3w = patchlib_type_get_method_by_param_count(wg_cls, "Check3x3Wall", 2);
@@ -2982,14 +3029,12 @@ static void tile_frame_important_postfix(patch_handle_t this, void **args,
             }
             break;
         case TERRARIA_TILE_OBJECT_WORKBENCH:
-        case TERRARIA_TILE_OBJECT_STYLE_2X1:
             if (patchlib_is_valid(m_chk_2x1)) {
                 void *cargs[3] = {&ix, &iy, &utype};
                 patchlib_method_invoke_args(m_chk_2x1, PATCH_NULL, NULL, cargs);
             }
             break;
         case TERRARIA_TILE_OBJECT_TABLE:
-        case TERRARIA_TILE_OBJECT_STYLE_3X2:
             if (patchlib_is_valid(m_chk_3x2)) {
                 void *cargs[3] = {&ix, &iy, &itype};
                 patchlib_method_invoke_args(m_chk_3x2, PATCH_NULL, NULL, cargs);
@@ -2999,12 +3044,6 @@ static void tile_frame_important_postfix(patch_handle_t this, void **args,
             if (patchlib_is_valid(m_chk_1x1)) {
                 void *cargs[3] = {&ix, &iy, &itype};
                 patchlib_method_invoke_args(m_chk_1x1, PATCH_NULL, NULL, cargs);
-            }
-            break;
-        case TERRARIA_TILE_OBJECT_STYLE_2X2:
-            if (patchlib_is_valid(m_chk_2x2)) {
-                void *cargs[3] = {&ix, &iy, &itype};
-                patchlib_method_invoke_args(m_chk_2x2, PATCH_NULL, NULL, cargs);
             }
             break;
         case TERRARIA_TILE_OBJECT_STYLE_3X3:
@@ -3474,7 +3513,7 @@ bool terraria_tile_manager_read_cell_state(int x, int y, unsigned short *out_typ
     if (out_header) *out_header = header;
     if (out_type) *out_type = type;
     /* 1.4.6: Tile.active() == (sTileHeader & 0x20) != 0 */
-    if (out_active) *out_active = (header & 0x20) != 0 && type != 0;
+    if (out_active) *out_active = (header & 0x20) != 0;
     if (out_frame_x) *out_frame_x = fx;
     if (out_frame_y) *out_frame_y = fy;
     return true;
@@ -3640,7 +3679,8 @@ static void tile_origin_of(const terraria_tile_handle_t *tile, int x, int y,
 }
 
 static bool tile_is_support_tile(int type) {
-    if (type <= 0)
+    /* 0 是原版泥土。调用方已经检查支撑格处于激活状态。 */
+    if (type < 0)
         return false;
     patch_handle_t main_cls = patchlib_type_get_type("Terraria", "Main");
     if (!patchlib_is_valid(main_cls))
@@ -3686,7 +3726,8 @@ static bool tile_is_support_tile(int type) {
 static bool g_structural_killing = false;
 
 static void kill_multitile_structure(const terraria_tile_handle_t *tile,
-                                     int ox, int oy, int w, int h) {
+                                     int ox, int oy, int w, int h,
+                                     bool suppress_drop) {
     if (!tile || g_structural_killing)
         return;
     static patch_handle_t wg_cls = PATCH_NULL;
@@ -3720,7 +3761,7 @@ static void kill_multitile_structure(const terraria_tile_handle_t *tile,
                 continue;
             int cx = ox + dx, cy = oy + dy;
             bool fail = false, effect_only = false;
-            bool no_item = !(dx == 0 && dy == 0);
+            bool no_item = suppress_drop || !(dx == 0 && dy == 0);
             void *args[5] = {&cx, &cy, &fail, &effect_only, &no_item};
             patchlib_method_invoke_args(m_kill, PATCH_NULL, NULL, args);
         }
@@ -3776,7 +3817,7 @@ static void validate_multitile_at(int i, int j, terraria_tile_handle_t *h) {
     if (!ok) {
         TEKLOG_INFO("tile structure invalid: %s origin=(%d,%d) %dx%d -> destroy",
                     h->internal_name ? h->internal_name : "?", ox, oy, w, hh);
-        kill_multitile_structure(h, ox, oy, w, hh);
+        kill_multitile_structure(h, ox, oy, w, hh, false);
     }
 }
 
@@ -3988,10 +4029,10 @@ static bool chest_can_destroy(int x, int y) {
     if (!patchlib_is_valid(g_m_chest_can_destroy) || !chest_array_ready())
         return true;
     int ix = x, iy = y;
-    bool result = true;
+    bool result = false;
     void *args[2] = {&ix, &iy};
-    patchlib_method_invoke_args(g_m_chest_can_destroy, PATCH_NULL, &result, args);
-    return result;
+    return patchlib_method_invoke_args(g_m_chest_can_destroy, PATCH_NULL, &result, args) &&
+           result;
 }
 
 static void chest_destroy_at(int x, int y) {
@@ -4243,7 +4284,8 @@ static bool world_kill_tile_prefix(patch_handle_t this, void **args,
     const int i = *(const int *)args[0];
     const int j = *(const int *)args[1];
     const bool fail = args[2] ? *(const bool *)args[2] : false;
-    if (fail)
+    const bool effect_only = args[3] ? *(const bool *)args[3] : false;
+    if (fail || effect_only)
         return false;
 
     unsigned short type = 0;
@@ -4258,16 +4300,23 @@ static bool world_kill_tile_prefix(patch_handle_t this, void **args,
     ensure_container_api();
     int ox = 0, oy = 0;
     tile_origin_of(h, i, j, fx, fy, &ox, &oy);
-    if (chest_find_at(ox, oy) < 0)
-        return false;
-    if (!chest_can_destroy(ox, oy)) {
-        /* 和原版箱子一样：有物品时挖不动，转为“敲击失败” */
-        if (args[2])
-            *(bool *)args[2] = true;
-        return false;
+    if (chest_find_at(ox, oy) >= 0) {
+        /* fail 是按值参数，桌面钩子不会写回它。直接跳过破坏。 */
+        if (!chest_can_destroy(ox, oy))
+            return true;
     }
-    chest_destroy_at(ox, oy);
-    return false;
+    if (g_structural_killing)
+        return false;
+
+    /* 由整件拆除流程负责掉落，避免先掉点击格、再掉左上格。 */
+    const bool no_item = args[4] && *(const bool *)args[4];
+    int w, height;
+    tile_geometry(h, &w, &height);
+    kill_multitile_structure(h, ox, oy, w, height, no_item);
+    if (read_tile_at(ox, oy, &type, &active, NULL, NULL) &&
+        (!active || (int)type != h->runtime_id))
+        chest_destroy_at(ox, oy);
+    return true;
 }
 
 /* ---- 右键交互 ---- */
@@ -4395,7 +4444,7 @@ static bool interaction_range_prefix(patch_handle_t this, void **args,
     if (!read_tile_at(cx, cy, &type, &active, &fx, &fy) || !active)
         return false;
     terraria_tile_handle_t *h = terraria_tile_manager_get_tile((int)type);
-    if (!tile_is_container(h))
+    if (!tile_is_interactive(h))
         return false;
 
     int w = 1, hh = 1;
@@ -4617,7 +4666,7 @@ static bool tile_interactions_use_prefix(patch_handle_t this, void **args,
     if (read_tile_at(x, y, &type, &active, &fx, &fy) && active &&
         (int)type >= g_vanilla_tile_count) {
         terraria_tile_handle_t *h = terraria_tile_manager_get_tile((int)type);
-        if (tile_is_container(h)) {
+        if (tile_is_interactive(h)) {
 #if defined(__ANDROID__)
             use_probe(this, x, y);
             int cur_chest = -1;
@@ -4666,7 +4715,7 @@ static bool tile_interactions_use_prefix(patch_handle_t this, void **args,
  * ========================================================================== */
 
 #if defined(__ANDROID__)
-/* PE SmartInteractScanSettings（struct，0x24 字节）：
+/* SmartInteractScanSettings 在 64 位运行时的字段布局：
  * Player* player; bool demand; bool full; pad2;
  * Vector2 mousevec; int LX, HX, LY, HY; */
 typedef struct {
@@ -4677,7 +4726,7 @@ typedef struct {
     float mouse_x;
     float mouse_y;
     int lx, hx, ly, hy;
-} pe_smart_scan_t;
+} tile_smart_scan_t;
 
 static patch_handle_t g_si_cand_field = PATCH_NULL;
 static patch_handle_t g_si_f_strict = PATCH_NULL;
@@ -4875,15 +4924,17 @@ static void smart_interact_fill_selected(patch_handle_t this,
 static void smart_interact_postfix(patch_handle_t this, void **args, void *result,
                                    const patch_method_signature_t *sig) {
     (void)sig;
-    if (!result || *(bool *)result)
-        return; /* 原版已有候选 */
+    if (!result)
+        return;
+    if (*(bool *)result)
+        return;
     if (!args || !args[0] || !args[1] || !patchlib_is_valid(this))
         return;
     smart_interact_resolve_fields();
     if (!patchlib_is_valid(g_si_cand_field) || !patchlib_is_valid(g_si_f_dist))
         return;
 
-    const pe_smart_scan_t *st = (const pe_smart_scan_t *)args[0];
+    const tile_smart_scan_t *st = (const tile_smart_scan_t *)args[0];
     if (!st || !patchlib_is_valid(st->player))
         return;
 
@@ -4925,7 +4976,7 @@ static void smart_interact_postfix(patch_handle_t this, void **args, void *resul
                 (int)type < g_vanilla_tile_count)
                 continue;
             terraria_tile_handle_t *h = terraria_tile_manager_get_tile((int)type);
-            if (!tile_is_container(h))
+            if (!tile_is_interactive(h))
                 continue;
             int ox = 0, oy = 0;
             tile_origin_of(h, tx, ty, fx, fy, &ox, &oy);
@@ -5061,7 +5112,7 @@ static void smart_interact_postfix(patch_handle_t this, void **args, void *resul
                     log_budget);
     }
 }
-#endif /* __ANDROID__ */
+#endif
 
 #if defined(__ANDROID__)
 /* Main.SetupNonSmartCursorAimTileCoords(ref lx, ref hx, ref ly, ref hy)
@@ -5106,7 +5157,7 @@ static void setup_aim_postfix(patch_handle_t this, void **args, void *result,
                 (int)type < g_vanilla_tile_count)
                 continue;
             terraria_tile_handle_t *h = terraria_tile_manager_get_tile((int)type);
-            if (!tile_is_container(h))
+            if (!tile_is_interactive(h))
                 continue;
             int ox = 0, oy = 0;
             tile_origin_of(h, tx, ty, fx, fy, &ox, &oy);
@@ -5136,6 +5187,111 @@ static void setup_aim_postfix(patch_handle_t this, void **args, void *result,
     if (log_budget++ % 300 == 0)
         TEKLOG_INFO("tile container: aim region -> (%d,%d)-(%d,%d)",
                     fox, foy, fox + fw, foy + fh);
+}
+#endif
+
+#if !defined(__ANDROID__)
+/* 每次原版查询后比较一次距离，描边和右键使用同一个目标。 */
+static void pc_tile_smart_postfix(patch_handle_t player, void **args, void *result,
+                                  const patch_method_signature_t *sig) {
+    (void)args;
+    (void)result;
+    (void)sig;
+    static patch_handle_t cursor, mouse_world, fields[11], lists[2], list_types[2];
+    if (!patchlib_is_valid(cursor)) {
+        patch_handle_t main_cls = patchlib_type_get_type("Terraria", "Main");
+        if (!patchlib_is_valid(main_cls))
+            return;
+        const char *names[] = {"SmartInteractNPC", "SmartInteractProj", "SmartInteractX",
+            "SmartInteractY", "TileInteractionLX", "TileInteractionLY", "TileInteractionHX",
+            "TileInteractionHY", "SmartInteractShowingGenuine", "SmartInteractShowingFake", "hideUI"};
+        for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i)
+            fields[i] = patchlib_type_get_field(main_cls, names[i]);
+        lists[0] = patchlib_type_get_field(main_cls, "SmartInteractTileCoords");
+        lists[1] = patchlib_type_get_field(main_cls, "SmartInteractTileCoordsSelected");
+        for (int i = 0; i < 2; ++i)
+            list_types[i] = patchlib_field_get_type_handle(lists[i]);
+        mouse_world = patchlib_type_get_method_by_param_count(main_cls, "get_MouseWorld", 0);
+        cursor = patchlib_type_get_method_by_param_count(main_cls, "get_SmartCursorIsUsed", 0);
+        patchlib_free(main_cls);
+    }
+
+    bool enabled = false, hidden = false, genuine = false;
+    struct { float x, y; } mouse;
+    if (!patchlib_method_invoke_args(cursor, PATCH_NULL, &enabled, NULL) || !enabled ||
+        !patchlib_method_invoke_args(mouse_world, PATCH_NULL, &mouse, NULL))
+        return;
+    patchlib_field_get_value(fields[10], PATCH_NULL, &hidden);
+    if (hidden)
+        return;
+    int npc = -1, proj = -1, vx = -1, vy = -1;
+    patchlib_field_get_value(fields[0], PATCH_NULL, &npc);
+    patchlib_field_get_value(fields[1], PATCH_NULL, &proj);
+    if (npc >= 0 || proj >= 0)
+        return;
+    patchlib_field_get_value(fields[2], PATCH_NULL, &vx);
+    patchlib_field_get_value(fields[3], PATCH_NULL, &vy);
+    patchlib_field_get_value(fields[8], PATCH_NULL, &genuine);
+
+    float best = 1.0e30f;
+    if (genuine && vx >= 0 && vy >= 0) {
+        float dx = fmaxf(0, fmaxf(vx * 16.0f - mouse.x, mouse.x - (vx + 1) * 16.0f));
+        float dy = fmaxf(0, fmaxf(vy * 16.0f - mouse.y, mouse.y - (vy + 1) * 16.0f));
+        best = dx * dx + dy * dy;
+    }
+    int target_x = -1, target_y = -1, ox = 0, oy = 0, w = 0, h = 0;
+    const int mx = (int)(mouse.x / 16.0f), my = (int)(mouse.y / 16.0f);
+    for (int y = my - 5; y <= my + 5; ++y) {
+        for (int x = mx - 5; x <= mx + 5; ++x) {
+            if (x < 0 || y < 0)
+                continue;
+            float dx = fmaxf(0, fmaxf(x * 16.0f - mouse.x, mouse.x - (x + 1) * 16.0f));
+            float dy = fmaxf(0, fmaxf(y * 16.0f - mouse.y, mouse.y - (y + 1) * 16.0f));
+            float distance = dx * dx + dy * dy;
+            if (distance >= best)
+                continue;
+            unsigned short type = 0;
+            bool active = false;
+            short fx = 0, fy = 0;
+            if (!read_tile_at(x, y, &type, &active, &fx, &fy) || !active)
+                continue;
+            terraria_tile_handle_t *tile = terraria_tile_manager_get_tile(type);
+            if (!tile_is_interactive(tile) || !player_reach_contains(player, x, y))
+                continue;
+            best = distance;
+            target_x = x;
+            target_y = y;
+            tile_origin_of(tile, x, y, fx, fy, &ox, &oy);
+            tile_geometry(tile, &w, &h);
+        }
+    }
+    if (target_x < 0)
+        return;
+
+    for (int i = 0; i < 2; ++i) {
+        patch_handle_t list = PATCH_NULL;
+        patchlib_field_get_value(lists[i], PATCH_NULL, &list);
+        if (!patchlib_is_valid(list))
+            continue;
+        patch_handle_t clear = patchlib_type_get_method_by_param_count(list_types[i], "Clear", 0);
+        if (patchlib_is_valid(clear)) {
+            patchlib_method_invoke_args(clear, list, NULL, NULL);
+            patchlib_free(clear);
+        }
+        for (int y = oy; y < oy + h; ++y) {
+            for (int x = ox; x < ox + w; ++x) {
+                struct { int x, y; } point = {x, y};
+                list_add_typed(list, list_types[i], &point);
+            }
+        }
+        patchlib_free(list);
+    }
+    int bounds[] = {target_x, target_y, ox, oy, ox + w - 1, oy + h - 1};
+    for (size_t i = 0; i < sizeof(bounds) / sizeof(bounds[0]); ++i)
+        patchlib_field_set_value(fields[i + 2], PATCH_NULL, &bounds[i]);
+    bool no = false;
+    patchlib_field_set_value(fields[8], PATCH_NULL, &enabled);
+    patchlib_field_set_value(fields[9], PATCH_NULL, &no);
 }
 #endif
 
@@ -5172,10 +5328,7 @@ static void ensure_interaction_hooks(void) {
         }
     }
 
-    if (!any_container)
-        return;
-
-    if (h_tile_object_place == PATCH_HOOK_INVALID_ID) {
+    if (any_container && h_tile_object_place == PATCH_HOOK_INVALID_ID) {
         patch_handle_t wg = patchlib_type_get_type("Terraria", "WorldGen");
         if (patchlib_is_valid(wg)) {
             /* PlaceObject(x, y, type, mute, style, alternate, random, direction)
@@ -5194,9 +5347,7 @@ static void ensure_interaction_hooks(void) {
     }
 
 #if defined(__ANDROID__)
-    /* 仅 PE：原版提供者不认自定义容器，需要注入候选；
-     * 这里只写 provider 自带 _candidate 的字段并把它作为 out candidate 返回，
-     * 不直接调用 Main 的 setter，避免托管异常跨边界 abort。 */
+    /* 将自定义交互图格交给原版智能互动候选选择。 */
     if (h_smart_interact == PATCH_HOOK_INVALID_ID) {
         patch_handle_t prov = patchlib_type_get_type(
                 "Terraria.GameContent.ObjectInteractions",
@@ -5232,6 +5383,22 @@ static void ensure_interaction_hooks(void) {
     }
 #endif
 
+#if !defined(__ANDROID__)
+    if (h_smart_interact == PATCH_HOOK_INVALID_ID) {
+        patch_handle_t main_cls = patchlib_type_get_type("Terraria", "Player");
+        if (patchlib_is_valid(main_cls)) {
+            patch_handle_t method = patchlib_type_get_method_by_param_count(
+                    main_cls, "SmartInteractLookup", 0);
+            if (patchlib_is_valid(method)) {
+                h_smart_interact = patchlib_install_prepost_hook(
+                        method, NULL, pc_tile_smart_postfix);
+                patchlib_free(method);
+            }
+            patchlib_free(main_cls);
+        }
+    }
+#endif
+
     if (h_interaction_range == PATCH_HOOK_INVALID_ID) {
         patch_handle_t player_cls = patchlib_type_get_type("Terraria", "Player");
         if (patchlib_is_valid(player_cls)) {
@@ -5248,7 +5415,7 @@ static void ensure_interaction_hooks(void) {
         }
     }
 
-    if (h_world_kill_tile == PATCH_HOOK_INVALID_ID) {
+    if (any_container && h_world_kill_tile == PATCH_HOOK_INVALID_ID) {
         patch_handle_t wg = patchlib_type_get_type("Terraria", "WorldGen");
         if (patchlib_is_valid(wg)) {
             patch_handle_t m = patchlib_type_get_method_by_param_count(wg, "KillTile", 5);
@@ -5509,4 +5676,9 @@ void terraria_tile_manager_destroy(void) {
 #endif
     g_apply_tile_light_installed = false;
     tefstd_vector_destroy(&g_terraria_tile_registry);
+    while (g_tile_outlines) {
+        tile_outline_entry_t *entry = g_tile_outlines;
+        g_tile_outlines = entry->next;
+        free(entry);
+    }
 }
