@@ -105,6 +105,7 @@ static patch_hook_id_t g_draw_hook = PATCH_HOOK_INVALID_ID;
 static bool g_enabled;
 #if defined(__ANDROID__)
 static void *g_menu_layout_root;
+static patch_hook_id_t g_mobile_version_hook = PATCH_HOOK_INVALID_ID;
 #endif
 static bool g_in_draw;
 static bool g_batch_open;
@@ -604,10 +605,10 @@ void terraria_gui_remove_draw(tef_gui_draw_cb cb) {
 /* ------------------------------------------------------------------ */
 
 #if defined(__ANDROID__)
-/* 使用原版手机菜单的版本布局，只镜像横向位置和对齐。 */
-static bool draw_mobile_menu_version(void) {
+/* 保留手机菜单的字体样式，位置直接按当前覆盖层的屏幕坐标计算。 */
+static bool draw_mobile_menu_version(float right, float bottom, patch_handle_t active_layout) {
     static patch_handle_t instance, version, layout, copy, draw;
-    static patch_handle_t anchor, alignment, location;
+    static patch_handle_t get_font, measure, scale_field, color_field;
     if (!g_menu_layout_root) {
         patch_handle_t menu_cls = patchlib_type_get_type("", "MainMenu_Layout");
         patch_handle_t layout_cls = patchlib_type_get_type("", "String_Layout");
@@ -617,13 +618,19 @@ static bool draw_mobile_menu_version(void) {
             return false;
         instance = patchlib_type_get_field(menu_cls, "Instance");
         version = patchlib_type_get_field(menu_cls, "VersionNumber");
-        anchor = patchlib_type_get_field(layout_cls, "Anchor");
-        alignment = patchlib_type_get_field(layout_cls, "Alignment");
-        location = patchlib_type_get_field(layout_cls, "Location");
+        scale_field = patchlib_type_get_field(layout_cls, "Scale");
+        color_field = patchlib_type_get_field(layout_cls, "Color");
         copy = patchlib_type_get_method_by_param_count(layout_cls, "Copy", 1);
-        patch_handle_t types[] = {layout_cls, string_cls};
-        draw = patchlib_type_get_method_by_param_types(gui_cls, "Draw", 2, types);
-        if (!instance || !version || !anchor || !alignment || !location || !copy || !draw)
+        get_font = patchlib_type_get_method_by_param_count(layout_cls, "GetFont", 0);
+        patch_handle_t font_cls = patchlib_type_get_type("Microsoft.Xna.Framework.Graphics", "SpriteFont");
+        measure = patchlib_type_get_method_by_param_types(font_cls, "MeasureString", 1, &string_cls);
+        patch_handle_t draw_types[] = {layout_cls, string_cls,
+            patchlib_type_get_type("Microsoft.Xna.Framework", "Vector2"),
+            patchlib_type_get_type("Microsoft.Xna.Framework.Graphics", "Color")};
+        if (draw_types[2] && draw_types[3])
+            draw = patchlib_type_get_method_by_param_types(gui_cls, "DrawWithShadow", 4, draw_types);
+        if (!instance || !version || !scale_field || !color_field ||
+            !copy || !draw || !get_font || !measure)
             return false;
         layout = patchlib_type_new_instance(layout_cls);
         if (layout)
@@ -637,28 +644,49 @@ static bool draw_mobile_menu_version(void) {
     if (!menu)
         return false;
     patchlib_field_get_value(version, menu, &original);
-    if (!original)
+    if (!original || original != active_layout)
         return false;
     void *copy_args[] = {&original};
     if (!patchlib_method_invoke_args(copy, layout, NULL, copy_args))
         return false;
-    v2f offset = {0};
-    patchlib_field_get_value(location, original, &offset);
-    offset.x = -offset.x;
-    int right = 36; /* LayoutCalculator.AnchorType.BottomRight */
-    patchlib_field_set_value(anchor, layout, &right);
-    patchlib_field_set_value(alignment, layout, &right);
-    patchlib_field_set_value(location, layout, &offset);
-
     void *pin = NULL;
     patch_handle_t label = text_handle(TEFKERNEL_BUILD_LABEL, &pin);
+    patch_handle_t font = PATCH_NULL;
+    patchlib_method_invoke_args(get_font, layout, &font, NULL);
+    float scale = 1.0f;
+    color4 color = {255, 255, 255, 255};
+    patchlib_field_get_value(scale_field, layout, &scale);
+    patchlib_field_get_value(color_field, layout, &color);
+    v2f size = {0};
     bool drawn = false;
-    if (label && ensure_batch()) {
-        void *draw_args[] = {&layout, &label};
-        drawn = patchlib_method_invoke_args(draw, PATCH_NULL, NULL, draw_args);
+    void *measure_args[] = {&label};
+    if (label && font && patchlib_method_invoke_args(measure, font, &size, measure_args) &&
+        size.x > 0 && size.y > 0 && scale > 0) {
+        const v2f pos = {right - size.x * scale, bottom - size.y * scale};
+        typedef void (*draw_shadow_fn)(void *, void *, v2f, color4, const void *);
+        draw_shadow_fn fn = (draw_shadow_fn)patchlib_method_get_pointer(draw);
+        if (fn) {
+            fn(layout, label, pos, color, NULL);
+            drawn = true;
+        }
     }
     text_release_temp(pin);
     return drawn;
+}
+
+/* 原版绘制版本号时，菜单的 SpriteBatch 已经打开，并处于同一套缩放状态。 */
+static void mobile_version_postfix(patch_handle_t self, void **args, void *result,
+                                  const patch_method_signature_t *sig) {
+    (void)self;
+    (void)result;
+    (void)sig;
+    if (!args || !args[0] || !read_stat_bool(a_game_menu, m_get_game_menu))
+        return;
+    const int width = read_stat_int(a_screen_w, m_get_screen_w, 0);
+    const int height = read_stat_int(a_screen_h, m_get_screen_h, 0);
+    if (width > 24 && height > 24)
+        draw_mobile_menu_version((float)width - 12.0f, (float)height - 12.0f,
+                                 *(patch_handle_t *)args[0]);
 }
 #else
 /* 原版 PC 版本号先画四个偏移 2 像素的黑边，再画正文。 */
@@ -735,6 +763,7 @@ static bool draw_desktop_menu_version(float x, float y) {
 }
 #endif
 
+#if !defined(__ANDROID__)
 static void draw_menu_version(const tef_gui_frame_t *frame, void *user) {
     (void)user;
     if (!frame->game_menu || frame->screen_w <= 24 || frame->screen_h <= 24)
@@ -742,22 +771,13 @@ static void draw_menu_version(const tef_gui_frame_t *frame, void *user) {
 
     float scale = 1.0f;
     float margin = 12.0f;
-#if defined(__ANDROID__)
-    if (draw_mobile_menu_version())
-        return;
-    /* 手机原版版本号走菜单布局缩放，覆盖层则直接使用屏幕坐标。 */
-    const float height_scale = (float)frame->screen_h / 480.0f;
-    const float width_scale = (float)frame->screen_w / 600.0f;
-    scale = height_scale < width_scale ? height_scale : width_scale;
-    margin *= scale;
-#else
     if (draw_desktop_menu_version((float)frame->screen_w - margin,
                                   (float)frame->screen_h - margin))
         return;
-#endif
     gui_text_anchored(TEFKERNEL_BUILD_LABEL, (float)frame->screen_w - margin,
                       (float)frame->screen_h - margin, scale, 0xFFFFFFFFu, 1.0f, 1.0f);
 }
+#endif
 
 static void frame_postfix(patch_handle_t this, void **args, void *result,
                           const patch_method_signature_t *sig) {
@@ -1002,8 +1022,22 @@ void terraria_gui_init(void) {
         draw = patchlib_type_get_method(t_main, "Draw");
     if (patchlib_is_valid(draw)) {
         g_draw_hook = patchlib_install_prepost_hook(draw, NULL, frame_postfix);
-        if (g_draw_hook != PATCH_HOOK_INVALID_ID)
+        if (g_draw_hook != PATCH_HOOK_INVALID_ID) {
+#if defined(__ANDROID__)
+            patch_handle_t gui_cls = patchlib_type_get_type("", "GUIString");
+            patch_handle_t types[] = {patchlib_type_get_type("", "String_Layout"),
+                patchlib_type_get_type("System.Text", "StringBuilder")};
+            if (gui_cls && types[0] && types[1]) {
+                patch_handle_t version_draw = patchlib_type_get_method_by_param_types(
+                        gui_cls, "Draw", 2, types);
+                if (version_draw)
+                    g_mobile_version_hook = patchlib_install_prepost_hook(
+                            version_draw, NULL, mobile_version_postfix);
+            }
+#else
             terraria_gui_add_draw(draw_menu_version, NULL);
+#endif
+        }
         TEKLOG_INFO("gui: ready (draw hook=%d, tex=%d)", (int) g_draw_hook,
                     m_draw_tex != PATCH_NULL);
     } else {
@@ -1020,6 +1054,10 @@ void terraria_gui_init(void) {
 
 void terraria_gui_shutdown(void) {
 #if defined(__ANDROID__)
+    if (g_mobile_version_hook != PATCH_HOOK_INVALID_ID) {
+        patchlib_uninstall_hook(g_mobile_version_hook);
+        g_mobile_version_hook = PATCH_HOOK_INVALID_ID;
+    }
     if (g_menu_layout_root) {
         patchlib_object_unroot(g_menu_layout_root);
         g_menu_layout_root = NULL;
