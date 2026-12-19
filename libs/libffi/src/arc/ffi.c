@@ -140,16 +140,20 @@ static void marshal(call_builder *cb, ffi_type *type, int var, void *data) {
   }
 #else
   if (type->type == FFI_TYPE_STRUCT) {
-    if (var) {
-      if (type->size > 0)
-        marshal_atom(cb, FFI_TYPE_POINTER, data);
-    } else {
-      int i;
-      
-      for (i = 0; i < type->size; i += sizeof(size_t)) {
-        marshal_atom(cb, FFI_TYPE_POINTER, data);
-        data += sizeof(size_t);
-      }
+    /* The struct need not be word aligned and may end inside a word, so
+       copy out only the bytes it has instead of loading whole words.
+       Of a closure's result (var) only the first word is loaded.  */
+    size_t size = type->size;
+    size_t i, n;
+
+    if (var && size > sizeof(size_t))
+      size = sizeof(size_t);
+
+    for (i = 0; i < size; i += sizeof(size_t)) {
+      n = size - i < sizeof(size_t) ? size - i : sizeof(size_t);
+      realign[0] = 0;
+      memcpy(realign, (char *) data + i, n);
+      marshal_atom(cb, FFI_TYPE_POINTER, realign);
     }
   }
 #endif
@@ -192,9 +196,10 @@ static void unmarshal_atom(call_builder *cb, int type, void *data) {
 /* for arguments passed by reference returns the pointer, otherwise the arg is copied (up to MAXCOPYARG bytes) */
 static void *unmarshal(call_builder *cb, ffi_type *type, int var, void *data) {
   size_t realign[2];
-  void *pointer;
 
 #if defined(__ARC64_ARCH64__)
+  void *pointer;
+
   if (type->size > 2 * __SIZEOF_POINTER__) {
         /* pass by reference */
         unmarshal_atom(cb, FFI_TYPE_POINTER, (char*)&pointer);
@@ -348,7 +353,10 @@ ffi_prep_closure_loc (ffi_closure * closure, ffi_cif * cif,
 		      void *user_data, void *codeloc)
 {
   uint32_t *tramp = (uint32_t *) & (closure->tramp[0]);
+
+#if defined(__ARC64_ARCH64__)
   size_t address_ffi_closure = (size_t) ffi_closure_asm;
+#endif
 
   switch (cif->abi)
     {
@@ -367,7 +375,7 @@ ffi_prep_closure_loc (ffi_closure * closure, ffi_cif * cif,
       FFI_ASSERT (tramp == codeloc);
       tramp[0] = CODE_ENDIAN (0x200a1fc0);	/* mov r8, pcl  */
       tramp[1] = CODE_ENDIAN (0x20200f80);	/* j [long imm] */
-      tramp[2] = CODE_ENDIAN (ffi_closure_asm);
+      tramp[2] = CODE_ENDIAN ((uint32_t) ffi_closure_asm);
       break;
 #endif
 
@@ -430,8 +438,14 @@ ffi_closure_inner (ffi_cif *cif,
       rvalue = alloca(cif->rtype->size);
 
     for (i = 0; i < cif->nargs; i++) {
-      avalue[i] = unmarshal(&cb, cif->arg_types[i], 1, ptr);
-      ptr += cif->arg_types[i]->size;
+      ffi_type *ty = cif->arg_types[i];
+
+      /* Lay the copies out the way ffi_prep_cif_core sized cif->bytes:
+         each one aligned for its type and padded to whole words, as
+         unmarshal() stores small structs a word at a time.  */
+      ptr = astorage + FFI_ALIGN (ptr - astorage, ty->alignment);
+      avalue[i] = unmarshal(&cb, ty, 1, ptr);
+      ptr += FFI_ALIGN (ty->size, sizeof(size_t));
     }
 
     fun (cif, rvalue, avalue, user_data);

@@ -1218,11 +1218,13 @@ void tpf_init_libtefkernel() {
     TPF_KERNEL_SYMBOL(terraria_buff_manager_find_buff);
     TPF_KERNEL_SYMBOL(terraria_buff_id_get_count);
     TPF_KERNEL_SYMBOL(terraria_buff_manager_add);
+    TPF_KERNEL_SYMBOL(terraria_buff_manager_add_ex);
     TPF_KERNEL_SYMBOL(terraria_buff_manager_time);
     TPF_KERNEL_SYMBOL(terraria_buff_manager_remove);
     TPF_KERNEL_SYMBOL(terraria_buff_manager_clear_debuffs);
     TPF_KERNEL_SYMBOL(terraria_buff_manager_refresh_display_text);
     TPF_KERNEL_SYMBOL(terraria_tile_manager_register_tile);
+    TPF_KERNEL_SYMBOL(terraria_tile_manager_register_with_outline);
     TPF_KERNEL_SYMBOL(terraria_tile_manager_unregister_tile);
     TPF_KERNEL_SYMBOL(terraria_tile_manager_get_tile);
     TPF_KERNEL_SYMBOL(terraria_tile_manager_find_tile);
@@ -1259,6 +1261,7 @@ void tpf_init_libtefkernel() {
     // prefix_manager
     TPF_KERNEL_SYMBOL(terraria_prefix_manager_register_prefix);
     TPF_KERNEL_SYMBOL(terraria_prefix_manager_unregister_prefix_by_id);
+    TPF_KERNEL_SYMBOL(terraria_prefix_manager_unregister_prefix);
     TPF_KERNEL_SYMBOL(terraria_prefix_manager_get_prefix);
     TPF_KERNEL_SYMBOL(terraria_prefix_manager_find_prefix);
     TPF_KERNEL_SYMBOL(terraria_prefix_id_get_count);

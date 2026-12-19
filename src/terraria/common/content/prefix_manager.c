@@ -28,6 +28,7 @@
 #include <string.h>
 
 #include "internal/log.h"
+#include "internal/terraria/content/item_manager.h"
 #include "patchlib/field.h"
 #if __ANDROID__
 #include "patchlib/il2cpp_api.h"
@@ -175,6 +176,24 @@ terraria_prefix_handle_t *terraria_prefix_manager_find_prefix(
     return NULL;
 }
 
+static bool unregister_prefix_at(const size_t index) {
+    const bool removed = tefstd_vector_erase(&g_terraria_prefix_registry, index, NULL);
+    if (removed && g_ids_assigned)
+        terraria_prefix_manager_assign_ids(terraria_prefix_id_get_count());
+    return removed;
+}
+
+bool terraria_prefix_manager_unregister_prefix(terraria_prefix_handle_t *prefix_handle) {
+    if (!prefix_handle) return false;
+    const size_t count = tefstd_vector_size(&g_terraria_prefix_registry);
+    for (size_t i = 0; i < count; ++i) {
+        terraria_prefix_handle_t **pp = tefstd_vector_at(&g_terraria_prefix_registry, i);
+        if (pp && *pp == prefix_handle)
+            return unregister_prefix_at(i);
+    }
+    return false;
+}
+
 bool terraria_prefix_manager_unregister_prefix_by_id(const int runtime_id) {
     if (runtime_id < 0) return false;
     const size_t count = tefstd_vector_size(&g_terraria_prefix_registry);
@@ -182,13 +201,8 @@ bool terraria_prefix_manager_unregister_prefix_by_id(const int runtime_id) {
         terraria_prefix_handle_t **pp =
             tefstd_vector_at(&g_terraria_prefix_registry, i);
         if (!pp || !*pp) continue;
-        if ((*pp)->runtime_id == runtime_id) {
-            const bool removed =
-                tefstd_vector_erase(&g_terraria_prefix_registry, i, NULL);
-            if (removed)
-                terraria_prefix_manager_assign_ids(terraria_prefix_id_get_count());
-            return removed;
-        }
+        if ((*pp)->runtime_id == runtime_id)
+            return unregister_prefix_at(i);
     }
     return false;
 }
@@ -510,6 +524,14 @@ static void item_rollable_postfix(patch_handle_t this, void **args, void *result
     const size_t custom = tefstd_vector_size(&g_terraria_prefix_registry);
     if (custom == 0) return;
 
+    patch_handle_t orig = *(patch_handle_t *)result;
+    if (!orig || !patchlib_is_valid(orig))
+        return;
+    const size_t orig_len = patchlib_array_length(orig);
+    if (orig_len == 0 || patchlib_array_element_size(orig) != sizeof(int))
+        return;
+
+    const terraria_prefix_category_t category = terraria_item_manager_get_prefix_category(this);
     const int base = terraria_prefix_id_get_count();
     const int max_extra = 256 - base;
     int extra[256];
@@ -521,6 +543,9 @@ static void item_rollable_postfix(patch_handle_t this, void **args, void *result
         if (!pp || !*pp) continue;
         terraria_prefix_handle_t *h = *pp;
         if (h->runtime_id < base || h->runtime_id > 255) continue;
+        if (h->category == TERRARIA_PREFIX_CAT_NONE ||
+            (h->category != TERRARIA_PREFIX_CAT_ANY && h->category != category))
+            continue;
         if (h->prefix_ops.can_roll && !h->prefix_ops.can_roll(h, this))
             continue;
         if (h->prefix_ops.roll_chance) {
@@ -530,18 +555,6 @@ static void item_rollable_postfix(patch_handle_t this, void **args, void *result
         extra[extra_n++] = h->runtime_id;
     }
     if (extra_n == 0) return;
-
-    patch_handle_t orig = *(patch_handle_t *) result;
-    size_t orig_len = 0;
-    if (orig != PATCH_NULL && patchlib_is_valid(orig)) {
-        if (patchlib_array_element_size(orig) != sizeof(int)) {
-            TEKLOG_WARN("prefix: GetRollablePrefixes returned non-int[] "
-                        "(elem_size=%zu), skip merge",
-                        patchlib_array_element_size(orig));
-            return;
-        }
-        orig_len = patchlib_array_length(orig);
-    }
 
     const size_t new_len = orig_len + (size_t) extra_n;
     patch_handle_t int_type = patchlib_get_basic_type(PATCH_INT32);

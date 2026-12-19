@@ -166,7 +166,7 @@ TEFKernel uses the following excellent open-source libraries to implement its co
 |:-----------------------------------------------|:-----------------------------------------------------------------------------------------------------------------------------------------------------|:-------------|
 | **[LZ4](https://github.com/lz4/lz4)**          | Ultra-fast lossless compression algorithm, used for real-time compression/decompression of TEF package entries                                       | BSD-2-Clause |
 | **[Dobby](https://github.com/jmpews/Dobby)**   | Cross-platform Hook framework for intercepting and modifying function calls (core for IL2CPP/Android platform)                                       | MIT          |
-| **[libffi](https://github.com/libffi/libffi)** | Foreign function interface library for dynamic invocation and type conversion (via [zuri-lang/ffi](https://github.com/zuri-lang/ffi) CMake bindings) | MIT          |
+| **[libffi 3.8.3](https://github.com/libffi/libffi/releases/tag/v3.8.3)** | Native function calls and callbacks on Android | MIT |
 | **[xDL](https://github.com/hexhacking/xDL)**   | Android platform enhanced `dlopen`/`dlsym` for reliably locating and loading `libil2cpp.so`                                                          | MIT          |
 
 ### Desktop-Specific Dependencies
@@ -177,7 +177,7 @@ TEFKernel uses the following excellent open-source libraries to implement its co
 
 > **💡 Notes**:
 > - All third-party libraries are used under their original licenses; TEFKernel does not modify their license terms.
-> - Some libraries (like libffi) are automatically integrated via the CMake build system, no manual download required.
+> - Android builds compile the bundled upstream libffi source with the project's CMake configuration. See the [upstream source and checksum](libs/libffi/UPSTREAM.md) and [MIT license](libs/libffi/LICENSE).
 > - HarmonyX is used only in the desktop (Windows/Linux/macOS) C# loader and is not required for the Android platform.
 > - Dobby is integrated only on mobile platforms and is not used on desktop.
 

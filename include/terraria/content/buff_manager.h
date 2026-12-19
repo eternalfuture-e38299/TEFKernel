@@ -75,9 +75,11 @@ typedef struct terraria_buff_ops_t {
 
     /**
      * @brief Buff 被成功挂到玩家身上时调用（Aura/一次性生效用）
-     * @warning player / 句柄由内核管理，不要持有
+     * @param source 施加者（Player 句柄）；环境、存档恢复和网络应用为 PATCH_NULL
+     * @warning player / source / 句柄由内核管理，不要持有
      */
-    void (*apply)(terraria_buff_handle_t *current, patch_handle_t player, int time);
+    void (*apply)(terraria_buff_handle_t *current, patch_handle_t player, int time,
+                  patch_handle_t source);
 
     /**
      * @brief 每帧回调：玩家身上该 Buff 仍激活时调用。
@@ -123,6 +125,11 @@ typedef struct terraria_buff_handle_t {
     terraria_buff_ops_t buff_ops;
 
     bool has_desc; //<< 是否存在介绍
+
+    /* 以下字段为新增能力，追加在末尾以保持既有字段偏移不变 */
+    bool persist_on_death;             //<< 死亡保留（对应 Main.persistentBuff）
+    int priority;                      //<< 同类顶替优先级，大者留下，默认 0
+    const char *group;                 //<< 同类分组；NULL/空 = 不参与互斥
 } terraria_buff_handle_t;
 
 /**
@@ -191,9 +198,28 @@ DEFINE_FUNCTION(void, terraria_buff_manager_visit_active, patch_handle_t player,
  * @brief 给玩家挂上自定义 Buff（写入 buffType / buffTime，由原版计时）
  * @param time 帧数（60 = 1 秒）；已存在时取较长者
  * @return 剩余帧数，失败返回 -1
+ * @note 等价于 add_ex(..., source = PATCH_NULL)
  */
 DEFINE_FUNCTION(int, terraria_buff_manager_add, terraria_buff_handle_t* buff_handle,
                 patch_handle_t player, int time)
+
+/**
+ * @brief 给玩家挂上自定义 Buff，并记录施加者
+ * @param buff_handle 自定义 Buff
+ * @param player      目标玩家
+ * @param time        帧数（60 = 1 秒）；已存在时取较长者
+ * @param source      施加者 Player 句柄；环境/系统传 PATCH_NULL
+ * @return 剩余帧数；失败（免疫、同类优先级不足、列表满、非 PvP 远端目标）返回 -1
+ *
+ * 行为对齐原版 Player.AddBuff：
+ *   · 目标 buffImmune[id] 为 true 时不生效；
+ *   · 客机对远端玩家：pvp = true 的 Buff 走消息 55 转发，其余拒绝本地写入；
+ *   · 服务端写入后广播消息 50；
+ *   · group 相同（非空）的自定义 Buff 按 priority 互斥，高优先级留下；
+ *   · light_pet / vanity_pet 与原版一样同类互斥。
+ */
+DEFINE_FUNCTION(int, terraria_buff_manager_add_ex, terraria_buff_handle_t* buff_handle,
+                patch_handle_t player, int time, patch_handle_t source)
 
 /**
  * @brief 玩家身上该 Buff 的剩余帧数（未挂上返回 0）

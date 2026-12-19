@@ -146,6 +146,16 @@ static void install_typed_net_hooks(patch_handle_t send_data, patch_handle_t sen
  * @param out_size 输出数据大小
  * @return 成功返回true
  */
+static int mod_multiplayer_version(const mod_handle_t *mod) {
+    if (!mod || !mod->manifest || !mod->owner_ml || !mod->owner_ml->ml_entry)
+        return 0;
+    const ml_ops_t *ops = mod->owner_ml->ml_entry->ops;
+    if (!ops || !ops->get_multiplayer_info)
+        return 0;
+    const multiplayer_mod_info_t *info = ops->get_multiplayer_info(mod->manifest);
+    return info ? info->version_code : 0;
+}
+
 static bool terraria_netmanager_get_all_versions(uint8_t **out_data, uint32_t *out_size) {
     if (!out_data || !out_size) return false;
 
@@ -250,8 +260,7 @@ static bool terraria_netmanager_get_all_versions(uint8_t **out_data, uint32_t *o
         offset += id_len;
 
         // 写入mod的version_code (从manifest获取)
-        const multiplayer_mod_info_t *mod_info = mod->owner_ml->ml_entry->ops->get_multiplayer_info(mod->manifest);
-        const int version_code = mod_info->version_code ? mod_info->version_code : 0;
+        const int version_code = mod_multiplayer_version(mod);
         buffer[offset++] = (version_code >> 24) & 0xFF;
         buffer[offset++] = (version_code >> 16) & 0xFF;
         buffer[offset++] = (version_code >> 8) & 0xFF;
@@ -566,8 +575,7 @@ static bool terraria_netmanager_compare_versions(const uint8_t *remote_data, con
                 if (!mod || !mod->mod_id || !mod->owner_ml) continue;
                 strncpy(local_mods[local_mod_found].id, mod->mod_id, 127);
                 local_mods[local_mod_found].id[127] = '\0';
-                const multiplayer_mod_info_t *mod_info = mod->owner_ml->ml_entry->ops->get_multiplayer_info(mod->manifest);
-                local_mods[local_mod_found].version = mod_info ? mod_info->version_code : 0;
+                local_mods[local_mod_found].version = mod_multiplayer_version(mod);
                 // 获取 ModLoader ID
                 const ml_info_t *ml_info = mod->owner_ml->ml_entry->info;
                 if (ml_info) {
@@ -862,34 +870,6 @@ static patch_handle_t terraria_netmanager_create_vanilla_connection_packet(int *
     return new_array;
 }
 
-static patch_handle_t terraria_netmanager_create_null_connection_packet() {
-    patch_handle_t uint8_type = patchlib_get_basic_type(PATCH_UINT8);
-    const uint16_t total_length = 5;
-    const int packet_length = 5;
-
-    patch_handle_t new_array = patchlib_array_create(packet_length, uint8_type);
-    patchlib_free(uint8_type);
-    if (!new_array) return NULL;
-
-    uint8_t *buffer = malloc(packet_length);
-    if (!buffer) {
-        patchlib_free(new_array);
-        return NULL;
-    }
-
-    int offset = 0;
-    buffer[offset++] = (uint8_t) (total_length & 0xFF);
-    buffer[offset++] = (uint8_t) ((total_length >> 8) & 0xFF);
-    buffer[offset++] = 1;
-    buffer[offset++] = 1;
-    buffer[offset++] = 'a';
-
-    patchlib_array_copy_from_c(new_array, buffer, packet_length);
-    free(buffer);
-
-    return new_array;
-}
-
 static connection_type_t terraria_netmanager_parse_tefconnection_packet(const uint8_t *data, const int data_len,
                                                                         const uint8_t client) {
     int offset = 1;
@@ -901,6 +881,11 @@ static connection_type_t terraria_netmanager_parse_tefconnection_packet(const ui
     }
 
     const uint8_t str_len = data[offset++];
+    if (str_len != strlen(TEFKERNEL_MAGIC_STRING) ||
+        offset + str_len > data_len ||
+        memcmp(&data[offset], TEFKERNEL_MAGIC_STRING, str_len) != 0)
+        return CONNECTION_TYPE_NONE;
+
     if (offset + str_len + 4 + 8 > data_len) {
         terraria_netmanager_client_errors[client] = ERROR_VERSION;
         snprintf(terraria_netmanager_error_details[client], sizeof(terraria_netmanager_error_details[client]),
@@ -908,14 +893,6 @@ static connection_type_t terraria_netmanager_parse_tefconnection_packet(const ui
         return CONNECTION_TYPE_VERSION_MISMATCH;
     }
 
-    // 检查魔数字符串
-    if (str_len != strlen(TEFKERNEL_MAGIC_STRING) ||
-        memcmp(&data[offset], TEFKERNEL_MAGIC_STRING, str_len) != 0) {
-        terraria_netmanager_client_errors[client] = ERROR_VERSION;
-        snprintf(terraria_netmanager_error_details[client], sizeof(terraria_netmanager_error_details[client]),
-                 "Invalid magic string");
-        return CONNECTION_TYPE_VERSION_MISMATCH;
-    }
     offset += str_len;
 
     // 读取gameRelease (跳过)
@@ -1340,10 +1317,15 @@ static bool get_data_hook(patch_handle_t instance, void **args,
                           const patch_method_signature_t *sig_info, void *result) {
     uint8_t msg_type = 0;
 #if defined(__ANDROID__)
-    uint8_t *buffer = *(patch_handle_t *) args[0] + sizeof(il2cpp_array_t);
+    if (!args[0] || !*(patch_handle_t *) args[0] || !args[1] || *(int *)args[1] <= 0)
+        return false;
+    il2cpp_array_t *packet = *(patch_handle_t *) args[0];
+    const int length = *(int *) args[1];
+    if ((uint32_t) length > packet->m_length)
+        return false;
+    uint8_t *buffer = (uint8_t *) (packet + 1);
     msg_type = buffer[0];
     const int start = 0;
-    const int length = *(int *) args[1];
 #else
     const int start = *(int *) args[0];
     const int length = *(int *) args[1];
@@ -1418,7 +1400,13 @@ static bool get_data_hook(patch_handle_t instance, void **args,
         int client = -1;
         patchlib_field_get_value(who_am_i, instance, &client);
 
-        if (client < 0 || client >= 256) return true;
+        if (client < 0 || client >= 256) {
+#if !defined(__ANDROID__)
+            free(buffer);
+            patchlib_free(read_buffer_array);
+#endif
+            return true;
+        }
 
         terraria_netmanager_client_connections[client] = CONNECTION_TYPE_NONE;
         terraria_netmanager_client_errors[client] = ERROR_NONE;
@@ -1474,18 +1462,23 @@ static bool get_data_hook(patch_handle_t instance, void **args,
                      "Vanilla client detected - TEFKernel required");
             TEKLOG_INFO("Received vanilla connection packet from client %d", client);
 
-            patch_handle_t array_null = terraria_netmanager_create_null_connection_packet();
+            // 收包入口已去掉两字节长度头，仅替换消息正文。
+            uint8_t body[] = {1, 1, 'a'};
 #if __ANDROID__
-            *(patch_handle_t *) args[0] = array_null;
-            *(int *) args[1] = 5;
-#else
-            *(int *) args[1] = 5;
-            for (int i = 0; i < 5; ++i) {
-                uint8_t byte = 0;
-                patchlib_array_at(array_null, i, &byte);
-                patchlib_array_set(read_buffer_array, start + i, &byte);
+            patch_handle_t byte_type = patchlib_get_basic_type(PATCH_UINT8);
+            patch_handle_t rejected = patchlib_array_create(sizeof(body), byte_type);
+            patchlib_free(byte_type);
+            if (rejected) {
+                patchlib_array_copy_from_c(rejected, body, sizeof(body));
+                *(patch_handle_t *) args[0] = rejected;
+                *(int *) args[1] = sizeof(body);
+            } else {
+                return true;
             }
-            patchlib_free(array_null);
+#else
+            *(int *) args[1] = sizeof(body);
+            for (size_t i = 0; i < sizeof(body); ++i)
+                patchlib_array_set(read_buffer_array, start + i, &body[i]);
             patchlib_free(read_buffer_array);
 #if !defined(__ANDROID__)
             free(buffer);
@@ -1493,6 +1486,10 @@ static bool get_data_hook(patch_handle_t instance, void **args,
 #endif
             return false;
         }
+#if !defined(__ANDROID__)
+        patchlib_free(read_buffer_array);
+        free(buffer);
+#endif
     }
     return false;
 }
@@ -1552,6 +1549,10 @@ static bool send_hook(patch_handle_t instance, void **args,
     if (pack_id == 1) {
         /* 同上：args[0] 是回调参数句柄，不在这里释放。 */
         patch_handle_t pack = terraria_netmanager_create_tefkernel_pack();
+        if (!pack) {
+            TEKLOG_ERROR("Could not build TEFKernel handshake; leaving the original packet");
+            return false;
+        }
         *(patch_handle_t *) args[0] = pack;
 #if defined(__ANDROID__)
         *(int *) args[1] = (int) patchlib_array_length(pack);

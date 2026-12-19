@@ -222,6 +222,11 @@ typedef struct terraria_tile_handle_t {
 DEFINE_FUNCTION(bool, terraria_tile_manager_register_tile,
                 terraria_tile_handle_t *tile)
 
+/** 注册图格及其高亮描边贴图。回调返回由内核释放的 Asset 句柄。 */
+DEFINE_FUNCTION(bool, terraria_tile_manager_register_with_outline,
+                terraria_tile_handle_t *tile,
+                patch_handle_t (*get_outline)(terraria_tile_handle_t *))
+
 /** Remove a previously registered tile. */
 DEFINE_FUNCTION(bool, terraria_tile_manager_unregister_tile,
                 terraria_tile_handle_t *tile)

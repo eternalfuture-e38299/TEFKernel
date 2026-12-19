@@ -189,6 +189,7 @@ static void initialize_postfix(patch_handle_t this, void **args, void *result,
     if (custom_buff > 0) {
         terraria_buff_manager_resize();
         terraria_buff_manager_raise_count();
+        terraria_buff_manager_install_update_hook();
         /* 语言在 Program.RunGame 阶段就已加载；这里先把 Lang._buffNameCache /
          * _buffDescriptionCache 扩到自定义 id，否则接下来的
          * ContentSamples.Initialize → 自定义物品 Item.SetDefaults /

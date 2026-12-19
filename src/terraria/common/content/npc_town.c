@@ -668,14 +668,14 @@ static void candidate_update_postfix(patch_handle_t main, void **args, void *res
     if (!candidates)
         return;
     const size_t length = patchlib_array_length(candidates);
-    /* PC 按 BOOL 封送；PE 按实际元素宽度复制。 */
+    /* 城镇 NPC 候选表是 bool[]，每项按一字节读写。 */
     for (size_t i = 0; i < tefstd_vector_size(&towns); ++i) {
         town_entry_t *entry = tefstd_vector_at(&towns, i);
         int id = entry->npc->runtime_id;
         if (id < terraria_npc_id_get_count() || id >= candidate_limit || (size_t)id >= length)
             continue;
 
-        int allowed = 0;
+        bool allowed = false;
         if (entry->config.can_move_in) {
             uint64_t exists = 1;
             void *any_args[] = {&id};
@@ -729,7 +729,7 @@ static void candidate_room_scan_postfix(patch_handle_t world, void **args, void 
             id >= candidate_limit || (size_t)id >= length ||
             (selected && id != priority))
             continue;
-        int allowed = 0;
+        bool allowed = false;
         if (patchlib_array_at(candidates, (size_t)id, &allowed) && allowed) {
             selected = entry;
             if (id == priority)
@@ -1126,12 +1126,14 @@ void npc_town_forget(terraria_npc_handle_t *npc) {
             const int id = npc->runtime_id;
             if (entry->config.can_move_in && id >= terraria_npc_id_get_count() && id < candidate_limit) {
                 patch_handle_t candidates = read_object(f_candidates, PATCH_NULL);
-                int no_candidate = 0;
+                bool no_candidate = false;
                 if (candidates && (size_t)id < patchlib_array_length(candidates))
                     patchlib_array_set(candidates, (size_t)id, &no_candidate);
                 patchlib_free(candidates);
-                if (read_int(f_prioritized, PATCH_NULL) == id)
-                    patchlib_field_set_value(f_prioritized, PATCH_NULL, &no_candidate);
+                if (read_int(f_prioritized, PATCH_NULL) == id) {
+                    int no_priority = 0;
+                    patchlib_field_set_value(f_prioritized, PATCH_NULL, &no_priority);
+                }
             }
             tefstd_vector_erase(&towns, i, NULL);
             return;

@@ -1,0 +1,35 @@
+#pragma once
+
+/* 与上游 configure 的平台设置保持一致，仅用于本项目的 CMake 构建。 */
+#define HAVE_ALLOCA 1
+#define STDC_HEADERS 1
+#define HAVE_MEMCPY 1
+#cmakedefine HAVE_MEMFD_CREATE 1
+#define HAVE_AS_CFI_PSEUDO_OP 1
+#if defined(__i386__)
+#define HAVE_AS_X86_PCREL 1
+#endif
+#define HAVE_INTTYPES_H 1
+#define HAVE_STDINT_H 1
+#define HAVE_STDLIB_H 1
+#define HAVE_STRING_H 1
+#define HAVE_SYS_STAT_H 1
+#define HAVE_SYS_TYPES_H 1
+#define SIZEOF_DOUBLE __SIZEOF_DOUBLE__
+#define SIZEOF_LONG_DOUBLE __SIZEOF_LONG_DOUBLE__
+#define SIZEOF_SIZE_T __SIZEOF_SIZE_T__
+#define EH_FRAME_FLAGS "a"
+
+#if defined(__APPLE__) || (defined(_WIN32) && !defined(_WIN64))
+#define SYMBOL_UNDERSCORE 1
+#endif
+#if defined(__ANDROID__) || defined(__APPLE__)
+#define FFI_MMAP_EXEC_WRIT 1
+#endif
+#cmakedefine FFI_EXEC_TRAMPOLINE_TABLE 1
+
+#ifdef LIBFFI_ASM
+#define FFI_HIDDEN(name)
+#else
+#define FFI_HIDDEN
+#endif
